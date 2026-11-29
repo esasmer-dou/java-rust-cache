@@ -15,7 +15,6 @@ Opt-in versioned L1 reads and owned JSON responses reduce repeated Redis reads a
 
 [Usage guide](docs/versioned-l1.md) · [Release notes](docs/RELEASE_NOTES_v0.9.3.md)
 
-
 New usage guide: [Explicit, bounded operations](docs/functional-operations.md).
 
 Native package compatibility: [Native availability and startup compatibility](docs/native-availability.md).
@@ -241,11 +240,50 @@ The shared timer only renews a lease after that lease's own renewal deadline.
 A tick immediately after acquisition does not issue another Redis call or delay
 the snapshot commit. Long-running jobs retain TTL renewal and fenced publication.
 
-Version `0.9.0` includes an optional native snapshot-batch capability.
-It is disabled by default. Select it with
-`reactor.cache.redis.snapshot-batch-enabled=true` or
-`REACTOR_CACHE_REDIS_SNAPSHOT_BATCH_ENABLED=true` only after testing your workload.
-This is an opt-in option, not the recommended production default.
+The source checkout also releases the renewal worker after 30 seconds with no
+scheduled renewal work. An open manual `tryAcquire` handle does not keep this
+worker alive. The next protected job starts it again. While a protected job is
+active, its renewal deadline remains scheduled, even for a long TTL. Closing the
+cache shuts down the worker. You do not need another property or executor.
+This removes an idle thread; it does not promise an exact RSS reduction or change
+Redis lock expiry. `tryAcquire` alone still does not enable automatic renewal.
+
+Native renewal supports only fenced snapshot-batch jobs on standalone Redis,
+including `refreshSnapshotWithLock` / `runSnapshotChecked`, with a lock TTL of
+300 ms through 24 hours. It requires the existing native Redis async runtime to
+have started through normal async reads; it never starts another runtime or
+falls back automatically. Keep the default for synchronous/write-only writers;
+do not add synthetic reads to warm it up. A cold runtime, missing extension,
+unsupported topology/task or invalid TTL fails before the business callback.
+Manual `tryAcquire` still does not start automatic renewal.
+
+The process-wide registry allows at most 128 leases, 64 KiB of retained identity
+capacity in total, and 2 KiB of combined key/owner capacity per lease. These are
+not RSS limits. Renewal uses the existing write connection/in-flight budgets,
+without a reserved connection or Java timer. Capacity, I/O or ownership failure
+makes the lease terminally lost; it does not retry or replay the business job.
+Commit/release waits for renewal cancellation to drain. Final commit still checks
+ownership and fencing; an unacknowledged drain is not a successful commit.
+
+Stop job admission and drain the Java scheduler before closing locks/cache and
+their dependencies. Keep callback resources open if scheduler drain times out.
+Native async completion callbacks run inline on the single Redis worker: keep
+them nonblocking. With renewal extension version 2 (Redis ABI remains 6),
+synchronous native renewal start/stop, lease commit/close and cache/manager close
+are rejected from that runtime before control state changes. The client, lease
+handle and pending operations remain available for the external owner to retry
+on an application/shutdown thread. No executor is created or selected implicitly.
+Other Tokio runtimes are not rejected by this identity guard. One lease stop
+on an external thread has a 5-second drain deadline; native client close shares
+one such deadline across its leases, but Java manager close visits leases
+individually, so total shutdown is not guaranteed to finish in 5 seconds.
+The native Redis runtime remains process-wide after idle/client close; the
+30-second Java-worker retirement above does not retire that runtime.
+
+Version `0.9.0` added a native snapshot-batch capability; from `0.10.0` it is
+on by default (paired reader measurement under live writers, 2026-11-29: no
+regression). Turn it off with `reactor.cache.redis.snapshot-batch-enabled=false` or
+`REACTOR_CACHE_REDIS_SNAPSHOT_BATCH_ENABLED=false`.
 `refreshSnapshotWithLock` and generated projection materializers use it when
 available on standalone/Sentinel. A small refresh uses two write calls instead
 of separate lock, fence, data, pointer and unlock calls. Final commit checks both
@@ -257,8 +295,62 @@ the extension does not change Redis ABI 6 or existing JNI signatures. Use the
 coordinated new native artifact to enable it. This is not a claim about an older
 published package or a universal latency guarantee.
 
+In the current source checkout, the owned snapshot batch has a 1 MiB byte budget.
+The budget counts retained key and payload capacity, plus 64 bytes per record.
+The record-count limit can flush a batch sooner. A `byte[]` record that cannot fit
+is rejected before its payload is copied into Rust. A rejected record makes that
+refresh fail, even if your callback catches the exception. The previous published
+snapshot stays active, and the lease is released. Previously flushed data from an
+unfinished version is not published and expires by its TTL.
+
+In the current source checkout, a full owned batch is sent when it reaches its
+record or byte limit. Only a partial final batch is written together with the
+fenced pointer publication. For example, 128 small records with `batchSize=64`
+need four write calls: acquire the lease, send two full batches, then publish
+the pointer. This count assumes standalone Redis with warm scripts and no
+renewal or transport failure. Neither the record nor the byte limit grows.
+
+Earlier batches may write versioned keys before publication. The current-version
+pointer changes only after the fenced commit succeeds. Readers should use the
+published snapshot, never an unfinished version. If the producer fails, pending
+data is discarded; already written, unpublished keys expire by their TTL.
+An ambiguous write failure is not replayed. This change requires a native binary
+built from the current sources; it does not change an already published package.
+
+This is not a 1 MiB allocation per call or a process-wide RSS limit. Java input,
+temporary encoding, Redis transport and concurrent refreshes have separate memory
+costs. Use smaller records or separate projections when one record exceeds the
+budget. The default path, Java API and Redis ABI 6 remain unchanged. This guard
+requires a native binary built from the updated source; it is not yet a new release.
+
+The current source also avoids a temporary heap allocation for each successful
+Redis `SET` acknowledgement. Snapshot keys reserve their final byte capacity
+before writing. No new property or Java API is needed. Error replies, total reply
+byte limits and the no-replay rule are unchanged. These are internal allocation
+reductions, not a guaranteed reduction in application RSS.
 
 Use this path when one writer process precomputes JSON and one or more REST pods read it without rebuilding DTO graphs.
+
+For L1-backed HTTP replies, `CacheResponses.reply(...)` transfers large snapshots
+natively by default from `0.10.0` (paired measurement 2026-11-29, 82 KB replies at
+64 connections: RPS 0.996, p99 0.967, memory unchanged). Bodies smaller than
+`reactor.cache.http.native-snapshot-min-bytes=65536` keep the managed direct-buffer
+copy path; this guard avoids extra handle/JNI lifecycle work for small bodies.
+Set `reactor.cache.http.native-snapshot-enabled=false` at startup to keep the copy
+path for every reply. Match the L1 entry-size budget to the payload. Java business
+logic, error policies and the HTTP payload do not change.
+
+An active transferred response keeps its L1 slot and response-byte budget until
+the last transport reference is released. Expiry or a reader refresh must not
+overwrite those bytes. Do not close the transferred snapshot yourself. The
+current native source holds the snapshot and budget in one owner instead of two
+nested owners. This removes one native owner allocation per transferred response;
+it does not promise a specific RSS reduction or change the copy-path default.
+Use a matching native build to receive this internal improvement.
+If the client disconnects while a synchronous Java handler is finishing, the
+undelivered result releases its native handle and buffer. This also covers a
+result already queued for an HTTP request that has been cancelled. No timer or
+extra worker is needed for this cleanup.
 
 ```java
 try (RustCache cache = RustCaches.create()) {
@@ -375,6 +467,42 @@ interface CustomerCacheReads {
 
 `@EnableRustCache` generates one managed native cache bean. `@GenerateProjectionReader` creates the
 bound reader implementation. Projection and index names are resolved once at startup.
+### Nonblocking Projection Reads (Current Source)
+
+Return `CompletionStage<CacheReadResult>` when a REST handler should not occupy a JNI
+worker while Redis is responding. The generated reader uses the existing bounded
+Rust Redis runtime. No additional Java executor is required.
+
+```java
+@GenerateProjectionReader(rootPrefix = "sample.cache.customer", restBean = true)
+interface CustomerCacheReads {
+    @ProjectionIdRead(projection = "detail")
+    java.util.concurrent.CompletionStage<CacheReadResult> customer(long id);
+
+    @ProjectionIndexRead(projection = "segment", index = "segment")
+    java.util.concurrent.CompletionStage<CacheReadResult> bySegment(String segment);
+}
+```
+
+Return the stage from the handler. Do not call `join()` or `get()`. Keep completion
+callbacks short; blocking database calls and expensive JSON transformations do not
+belong on the Redis completion thread. Native in-flight limits and timeouts still
+apply. Errors complete the stage exceptionally; there is no blocking fallback.
+Existing synchronous methods remain available. Bound readers also expose
+`getByIdAsync`, `getMetaAsync` and bound-index `getAsync`.
+
+This is an explicit API choice, not a profile default or a guaranteed speedup.
+The one-CPU sample HTTP comparison failed the RPS, p99 and memory limits; its
+default handlers remain synchronous. Async reads also allocate completion stages
+and use a shared Java timeout timer to guard callback delivery. Redis I/O and
+its deadline stay in the separate Rust runtime. Measure the complete HTTP path
+under the same CPU and memory limits before switching a production route.
+
+With optional L1, this result API returns a defensive byte-array copy. It does not
+transfer a pinned snapshot across cancellation. Use the existing explicit snapshot
+API when its ownership contract is needed. This source change is not part of the
+published `0.9.2` package; use an aligned build containing the new generated reader.
+
 The reader contract may inherit non-generic annotated methods from another interface. Default helper
 methods are left untouched. Generic reader contracts, blank prefixes, and invalid generated class
 names fail the build instead of falling back to runtime reflection.
@@ -466,6 +594,71 @@ There is no reflection on this read path and no automatic caching of HTTP respon
 `allowL1=true` only permits configured L1: absent/zero max-entries remains Redis-only. A configured
 slab consumes bounded per-process native memory; this helper adds no L1 defaults or new ABI.
 
+#### Native Deferred HTTP Reads (Source Only)
+
+The current source also supports `DeferredCacheRead` for generated ID and index
+reads. This is separate from `CompletionStage<CacheReadResult>`. The Java handler
+chooses the read and error policy. Rust resolves the snapshot version, waits for
+the payload GET, and transfers its body to HTTP without a Java payload array or
+Java completion callback. Neither Redis wait holds the JNI worker.
+
+```java
+// Generated reader contract:
+@ProjectionIdRead(projection = "detail")
+DeferredCacheRead customerDeferred(long id);
+
+// Controller fields: build this policy once, not on every request.
+private final CacheResponses.DeferredPolicy replies = CacheResponses.deferred(
+        "customer_not_found", "cache_not_ready", false);
+
+// Controller method body:
+return replies.reply(reads.customerDeferred(customerId));
+```
+
+Use `com.reactor.rust.cache.api.DeferredCacheRead` in the reader contract.
+These are fragments for the reader and controller, not one class. Keep your
+existing error-policy selection instead of copying `false` blindly. The policy
+registers reusable error bodies at startup. Each read is one-pass: pass it to
+`reply` once, or close it if you abandon it before submission. A submitted body
+belongs to the HTTP lifecycle; disconnect and timeout cleanup release it.
+An L1 hit keeps its existing owned-value path. L1 is not enabled by this API.
+
+Deferred and public async reads share the existing bounded connection pool and
+in-flight limit. For an explicit-key read, if an idle single-node connection is
+immediately available, JNI attempts one nonblocking GET write before returning. It never waits for a
+pool permit, socket readiness or a Redis reply. A busy pool uses the existing
+bounded async wait. Any remaining write, connection setup and response read
+await inside the Rust HTTP future. An idle socket is registered with the current I/O driver only when its
+runtime changes. Ordinary reuse on the same runtime needs no re-registration.
+The hot read needs no actor queue, new task, Java callback or second socket pool.
+RESP parsing is polled by the HTTP future;
+this is not a separate CPU executor for large payloads. Response-size and byte
+budgets still apply. Cancellation releases admission; an unfinished socket is
+closed rather than returned to the pool. Only a fully consumed reply allows reuse.
+Stopping HTTP does not close the pool used by other Redis callers. Its idle
+sockets can move to the next HTTP runtime or the public async Redis runtime;
+buffered, unread RESP bytes are rejected rather than discarded during a move.
+Sentinel/Cluster keep their existing isolated-runtime path. Snapshot reads use
+a lazily registered native plan. Each Redis client holds at most 256 distinct
+plans; closing the client releases them. The existing version-cache interval
+still controls metadata refresh. Concurrent refreshes share one operation.
+As in a synchronous read, a snapshot selected at submission stays bound to that
+read. Expiring the metadata lookup interval does not cancel an already sent GET
+or close a healthy socket. Later lookups refresh the pointer. The data-age limit
+is separate and is checked before and after the body read.
+`invalidateVersionCache()` also invalidates the native plan, and an older
+in-flight refresh cannot publish over that invalidation. Missing metadata is
+not negatively cached. Freshness, stale-response policy, key escaping and error
+bodies remain part of the read contract. Synchronous and public async APIs
+keep their existing behavior.
+
+This path requires aligned current cache, REST and native sources. It is not in
+the published cache `0.9.2` package or its bundled native binary. Existing JNI
+signatures and ABI numbers are unchanged; additional native exports are required.
+Do not combine a newly compiled caller with an older SO/DLL. The sample keeps
+its synchronous default while the equal-budget p99 gate remains open. There is
+no automatic fallback or promise that async improves every workload.
+
 ## Writer-Side Boilerplate Helpers
 
 `java-rust-cache` also includes small helper classes for cache processes. These helpers are
@@ -484,6 +677,11 @@ deliberately explicit:
 - `JsonWriter` provides UTF-8 JSON escaping and primitive field helpers. Your domain writer still
   decides every JSON field.
 - `JdbcRepository` centralizes connection/query/page/lifecycle boilerplate around a `DataSource`.
+  For a grouped snapshot that usually exceeds the small-result probe, declare
+  `GroupQuery.cursor(sql)` once in your repository. It runs one SELECT with bounded fetches,
+  without a probe. `GroupQuery.bounded(sql, probeRows, orderBy)` retains the small-result path.
+  Both enforce group/row limits and callback lifetime. Neither retries a consumed callback.
+  Cursor transactions require cleanup; fewer SELECTs do not guarantee lower RSS or latency.
 - `HikariDataSources` can create a Hikari pool from `sample.db.*`-style properties, but Hikari is an
   optional dependency. Reader-only services do not need to load it. Pool tuning keys have small
   built-in defaults, so a writer can start with only JDBC URL, driver, username and password.
@@ -537,6 +735,20 @@ rules. Buffer size limits and reset behavior remain in force. This change requir
 no new property, thread, cache or per-thread retained buffer. It does not enable
 the separate optional SWAR writer. A lower encoding cost does not remove database,
 Redis lock, publication or JVM compilation time from a refresh job.
+
+For fixed JSON structure, a subclass can prepare `literal("{\"customer\":{")`
+once in a `static final JsonLiteral` field and call `appendTo(out)`. Preparation
+is limited to 16 KiB of encoded text. Use this only for trusted, fixed JSON
+syntax. Keep application values on `JsonField.string(...)` or `quote(...)` so
+quotes and user input are escaped. No property, worker or retained per-thread
+buffer is needed.
+
+When a cursor reveals the count only after encoding the rows, reserve its zero
+with `out.reserveNonNegativeInt()`. After closing the JSON document, call
+`out.toByteArrayWithNonNegativeInt(offset, count)`. This creates the caller-owned
+result without first shifting the scratch array. It is not zero-copy; the final
+`byte[]` and the existing output size limit remain. Existing append, backpatch
+and `toByteArray()` APIs keep their behavior.
 
 All keys can be provided as Java system properties, environment variables, or a `Properties` object.
 

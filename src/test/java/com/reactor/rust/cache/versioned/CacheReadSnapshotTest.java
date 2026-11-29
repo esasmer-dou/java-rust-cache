@@ -171,6 +171,112 @@ class CacheReadSnapshotTest {
     }
 
     @Test
+    void closingCopyRetainsOnOverflowAndReleasesExactlyOnceAfterSuccess() {
+        var releases = new AtomicInteger();
+        CacheReadSnapshot snapshot = new CacheReadSnapshot(
+                com.reactor.rust.cache.api.CacheReadResult.Status.HIT, "v", 2) {
+            protected void copyTo(ByteBuffer out, int offset) {
+                assertEquals(0, releases.get());
+                out.put(offset, (byte) 42).put(offset + 1, (byte) 7);
+            }
+            protected void release() { releases.incrementAndGet(); }
+        };
+        try (snapshot) {
+            assertEquals(-2, snapshot.writeAndCloseTo(ByteBuffer.allocateDirect(2), 1));
+            assertEquals(0, releases.get());
+            var out = ByteBuffer.allocateDirect(4);
+            assertEquals(2, snapshot.writeAndCloseTo(out, 2));
+            assertEquals(42, out.get(2));
+            assertEquals(7, out.get(3));
+            assertEquals(1, releases.get());
+            snapshot.close();
+            assertEquals(1, releases.get());
+            assertThrows(IllegalStateException.class, () -> snapshot.writeAndCloseTo(out, 0));
+        }
+    }
+
+    @Test
+    void closingCopyCancellationDefersReleaseUntilCopyCompletes() throws Exception {
+        var entered = new CountDownLatch(1);
+        var resume = new CountDownLatch(1);
+        var releases = new AtomicInteger();
+        CacheReadSnapshot snapshot = new CacheReadSnapshot(
+                com.reactor.rust.cache.api.CacheReadResult.Status.HIT, "v", 1) {
+            protected void copyTo(ByteBuffer out, int offset) {
+                entered.countDown();
+                try { assertTrue(resume.await(5, TimeUnit.SECONDS)); }
+                catch (InterruptedException e) { throw new AssertionError(e); }
+                assertEquals(0, releases.get());
+                out.put(offset, (byte) 42);
+            }
+            protected void release() { releases.incrementAndGet(); }
+        };
+        try (snapshot; var executor = Executors.newSingleThreadExecutor()) {
+            var task = executor.submit(() -> snapshot.writeAndCloseTo(ByteBuffer.allocateDirect(1), 0));
+            assertTrue(entered.await(5, TimeUnit.SECONDS));
+            snapshot.close();
+            snapshot.close();
+            assertEquals(0, releases.get());
+            resume.countDown();
+            assertEquals(1, task.get(5, TimeUnit.SECONDS));
+            assertEquals(1, releases.get());
+        } finally { resume.countDown(); }
+        assertEquals(1, releases.get());
+    }
+
+    @Test
+    void closingCopyValidationAndCopyFailuresPreserveRetryOwnership() {
+        var releases = new AtomicInteger();
+        CacheReadSnapshot snapshot = new CacheReadSnapshot(
+                com.reactor.rust.cache.api.CacheReadResult.Status.HIT, "v", 1) {
+            protected void copyTo(ByteBuffer out, int offset) { out.put(offset, (byte) 42); }
+            protected void release() { releases.incrementAndGet(); }
+        };
+        try (snapshot) {
+            assertThrows(NullPointerException.class, () -> snapshot.writeAndCloseTo(null, 0));
+            assertThrows(IndexOutOfBoundsException.class,
+                    () -> snapshot.writeAndCloseTo(ByteBuffer.allocateDirect(1), -1));
+            assertThrows(java.nio.ReadOnlyBufferException.class,
+                    () -> snapshot.writeAndCloseTo(ByteBuffer.allocateDirect(1).asReadOnlyBuffer(), 0));
+            assertEquals(0, releases.get());
+            var out = ByteBuffer.allocateDirect(1);
+            assertEquals(1, snapshot.writeAndCloseTo(out, 0));
+            assertEquals(42, out.get(0));
+            assertEquals(1, releases.get());
+        }
+        assertEquals(1, releases.get());
+    }
+
+    @Test
+    void closingCopyFailureAfterConcurrentCloseReleasesExactlyOnce() throws Exception {
+        var entered = new CountDownLatch(1);
+        var resume = new CountDownLatch(1);
+        var releases = new AtomicInteger();
+        CacheReadSnapshot snapshot = new CacheReadSnapshot(
+                com.reactor.rust.cache.api.CacheReadResult.Status.HIT, "v", 1) {
+            protected void copyTo(ByteBuffer out, int offset) {
+                entered.countDown();
+                try { assertTrue(resume.await(5, TimeUnit.SECONDS)); }
+                catch (InterruptedException e) { throw new AssertionError(e); }
+                throw new IllegalStateException("copy failed");
+            }
+            protected void release() { releases.incrementAndGet(); }
+        };
+        try (snapshot; var executor = Executors.newSingleThreadExecutor()) {
+            var task = executor.submit(() -> snapshot.writeAndCloseTo(ByteBuffer.allocateDirect(1), 0));
+            assertTrue(entered.await(5, TimeUnit.SECONDS));
+            snapshot.close();
+            assertEquals(0, releases.get());
+            resume.countDown();
+            var failure = assertThrows(java.util.concurrent.ExecutionException.class,
+                    () -> task.get(5, TimeUnit.SECONDS));
+            assertInstanceOf(IllegalStateException.class, failure.getCause());
+            assertEquals(1, releases.get());
+        } finally { resume.countDown(); }
+        assertEquals(1, releases.get());
+    }
+
+    @Test
     void httpProducerKeepsOwnershipOnOverflowAndPreservesEmptyBodiesAndErrorCodes() {
         var data = com.reactor.rust.cache.api.CacheReadResult.hit(new byte[]{'{','}'});
         try (var snapshot = CacheReadSnapshot.takeOwnership(data)) {

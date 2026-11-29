@@ -234,6 +234,8 @@ public final class ProjectionReaderProcessor extends AbstractProcessor {
         String returnType = method.getReturnType().toString();
         boolean snapshot = returnType.equals("com.reactor.rust.cache.api.CacheReadSnapshot");
         boolean backendValue = returnType.equals("com.reactor.rust.cache.api.CacheReadValue");
+        boolean deferred = returnType.equals("com.reactor.rust.cache.api.DeferredCacheRead");
+        boolean async = isAsyncResult(method);
         String name = method.getSimpleName().toString();
         out.write("    @Override\n    public " + returnType + " " + name + "(");
         for (int parameter = 0; parameter < method.getParameters().size(); parameter++) {
@@ -243,10 +245,10 @@ public final class ProjectionReaderProcessor extends AbstractProcessor {
         }
         out.write(") {\n");
         if (annotation(method, ID_READ) != null) {
-            out.write("        return bound" + index + (backendValue ? ".readById(" : snapshot ? ".snapshotById(" : ".getById(")
+            out.write("        return bound" + index + (deferred ? ".prepareById(" : async ? ".getByIdAsync(" : backendValue ? ".readById(" : snapshot ? ".snapshotById(" : ".getById(")
                     + method.getParameters().get(0).getSimpleName() + ");\n");
         } else if (annotation(method, META_READ) != null) {
-            out.write("        return bound" + index + (backendValue ? ".readMeta();\n" : snapshot ? ".snapshotMeta();\n" : ".getMeta();\n"));
+            out.write("        return bound" + index + (deferred ? ".prepareMeta();\n" : async ? ".getMetaAsync();\n" : backendValue ? ".readMeta();\n" : snapshot ? ".snapshotMeta();\n" : ".getMeta();\n"));
         } else if (annotation(method, METRICS_READ) != null) {
             out.write("        return " + (allowL1 ? "readers.metricsJson(cache)" : "cache.metricsJson()") + ";\n");
         } else {
@@ -261,7 +263,7 @@ public final class ProjectionReaderProcessor extends AbstractProcessor {
                 out.write("        if (normalizedKey == null || normalizedKey.isBlank()) "
                         + "normalizedKey = \"" + escape(defaultValue) + "\";\n");
             }
-            out.write("        return bound" + index + (backendValue ? ".read(normalizedKey);\n" : snapshot ? ".snapshot(normalizedKey);\n" : ".get(normalizedKey);\n"));
+            out.write("        return bound" + index + (deferred ? ".prepare(normalizedKey);\n" : async ? ".getAsync(normalizedKey);\n" : backendValue ? ".read(normalizedKey);\n" : snapshot ? ".snapshot(normalizedKey);\n" : ".get(normalizedKey);\n"));
         }
         out.write("    }\n\n");
     }
@@ -291,16 +293,22 @@ public final class ProjectionReaderProcessor extends AbstractProcessor {
                 error(method, "Metadata and metrics reader methods must not declare parameters");
             }
             if (!method.getReturnType().toString().equals("com.reactor.rust.cache.api.CacheReadResult")
+                    && !method.getReturnType().toString().equals("com.reactor.rust.cache.api.DeferredCacheRead")
+                    && !isAsyncResult(method)
                     && !(allowL1 && method.getReturnType().toString().equals("com.reactor.rust.cache.api.CacheReadSnapshot"))
                     && !(allowL1 && method.getReturnType().toString().equals("com.reactor.rust.cache.api.CacheReadValue"))
                     && annotation(method, METRICS_READ) == null) {
-                error(method, "Projection reader methods must return CacheReadResult; allowL1=true also supports CacheReadSnapshot or backend-selected CacheReadValue");
+                error(method, "Projection reader methods must return CacheReadResult, DeferredCacheRead or CompletionStage<CacheReadResult>; allowL1=true also supports CacheReadSnapshot or backend-selected CacheReadValue");
             }
             if (annotation(method, METRICS_READ) != null
                     && !method.getReturnType().toString().equals(String.class.getName())) {
                 error(method, "@CacheMetricsRead method must return String");
             }
         }
+    }
+
+    private static boolean isAsyncResult(ExecutableElement method) {
+        return method.getReturnType().toString().equals("java.util.concurrent.CompletionStage<com.reactor.rust.cache.api.CacheReadResult>");
     }
 
     private javax.lang.model.element.AnnotationMirror annotation(Element element, String type) {

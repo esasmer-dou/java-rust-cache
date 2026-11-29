@@ -1,6 +1,8 @@
 package com.reactor.rust.cache.projection;
 
 import com.reactor.rust.cache.api.CacheReadResult;
+import com.reactor.rust.cache.api.DeferredCacheRead;
+import java.util.concurrent.CompletableFuture;
 import com.reactor.rust.cache.core.RustCache;
 import com.reactor.rust.cache.versioned.VersionedJsonCacheReader;
 
@@ -124,6 +126,20 @@ public final class VersionedJsonProjectionReaders {
         public CacheReadResult getMeta() {
             return reader == null ? CacheReadResult.cacheNotReady() : reader.getMeta();
         }
+        public DeferredCacheRead prepareById(long id) {
+            return reader == null ? DeferredCacheRead.ready(CacheReadResult.cacheNotReady()) : reader.prepareById(id);
+        }
+        public DeferredCacheRead prepareMeta() {
+            return reader == null ? DeferredCacheRead.ready(CacheReadResult.cacheNotReady()) : reader.prepareMeta();
+        }
+
+        public CompletableFuture<CacheReadResult> getByIdAsync(long id) {
+            return reader == null ? CompletableFuture.completedFuture(CacheReadResult.cacheNotReady()) : reader.getByIdAsync(id);
+        }
+
+        public CompletableFuture<CacheReadResult> getMetaAsync() {
+            return reader == null ? CompletableFuture.completedFuture(CacheReadResult.cacheNotReady()) : reader.getMetaAsync();
+        }
 
         public BoundIndex bind(ProjectionIndex index) {
             return new BoundIndex(reader, requireValue(index, "index"));
@@ -136,11 +152,11 @@ public final class VersionedJsonProjectionReaders {
 
     public static final class BoundIndex {
 
-        private final VersionedJsonCacheReader reader;
+        private final VersionedJsonCacheReader.BoundIndex reader;
         private final String name;
 
         private BoundIndex(VersionedJsonCacheReader reader, String name) {
-            this.reader = reader;
+            this.reader = reader == null ? null : reader.bindIndex(name);
             this.name = name;
         }
 
@@ -149,7 +165,13 @@ public final class VersionedJsonProjectionReaders {
         }
 
         public CacheReadResult get(String value) {
-            return reader == null ? CacheReadResult.cacheNotReady() : reader.getIndex(name, value);
+            return reader == null ? CacheReadResult.cacheNotReady() : reader.get(value);
+        }
+        public DeferredCacheRead prepare(String value) {
+            return reader == null ? DeferredCacheRead.ready(CacheReadResult.cacheNotReady()) : reader.prepare(value);
+        }
+        public CompletableFuture<CacheReadResult> getAsync(String value) {
+            return reader == null ? CompletableFuture.completedFuture(CacheReadResult.cacheNotReady()) : reader.getAsync(value);
         }
     }
 

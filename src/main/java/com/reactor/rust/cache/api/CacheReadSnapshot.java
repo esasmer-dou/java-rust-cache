@@ -4,6 +4,8 @@ import java.nio.ByteBuffer;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.VarHandle;
 import java.util.Objects;
+import com.reactor.rust.cache.internal.nativebridge.NativeRedisBridge;
+import com.reactor.rust.cache.core.RedisCacheException;
 
 /** Transferable immutable payload ownership. No raw array/buffer escapes; close after consumption. */
 public abstract non-sealed class CacheReadSnapshot implements CacheReadValue, AutoCloseable {
@@ -15,7 +17,8 @@ public abstract non-sealed class CacheReadSnapshot implements CacheReadValue, Au
             throw new ExceptionInInitializerError(failure);
         }
     }
-    private volatile int state; // open, writing, closed, close-after-write; no separate atomic object
+    private volatile int state; // open, writing, closed, close-after-write, native
+    private ByteBuffer transferredBuffer;
     private final CacheReadResult.Status status;
     private final String version;
     private final int length;
@@ -34,23 +37,96 @@ public abstract non-sealed class CacheReadSnapshot implements CacheReadValue, Au
 
     /** Copies into the response buffer, not into an intermediate payload array. */
     public final int writeTo(ByteBuffer out, int offset) {
-        if (!STATE.compareAndSet(this, 0, 1)) throw new IllegalStateException("Snapshot is closed or already being written");
+        beginWrite();
         try {
             Objects.checkFromIndexSize(offset, 0, out.capacity());
             if (length > out.capacity() - offset) return -length;
             copyTo(out, offset);
             return length;
         } finally {
-            if (!STATE.compareAndSet(this, 1, 0)) { STATE.setVolatile(this, 2); release(); }
+            if (finishWrite(false)) release();
         }
+    }
+
+    /** Closes after a successful copy; capacity overflow retains ownership for retry. */
+    public final int writeAndCloseTo(ByteBuffer out, int offset) {
+        beginWrite();
+        try {
+            Objects.checkFromIndexSize(offset, 0, out.capacity());
+            if (length > out.capacity() - offset) {
+                if (finishWrite(false)) release();
+                return -length;
+            }
+            copyTo(out, offset);
+        } catch (RuntimeException | Error failure) {
+            if (state != 2 && finishWrite(false)) release();
+            throw failure;
+        }
+        // A successful one-shot writer alone owns states 1/3; no reopen CAS is needed.
+        state = 2;
+        release();
+        return length;
     }
 
     protected abstract void copyTo(ByteBuffer out, int offset);
     protected abstract void release();
 
+    protected ByteBuffer nativeBuffer() { return null; }
+    protected int nativeOffset() { return 0; }
+
+    private void beginWrite() {
+        if (!STATE.compareAndSet(this, 0, 1)) {
+            throw new IllegalStateException("Snapshot is closed or already being written");
+        }
+    }
+
+    private boolean finishWrite(boolean closeAfterCopy) {
+        if (!closeAfterCopy && STATE.compareAndSet(this, 1, 0)) return false;
+        // Only the writer may release states 1/3; cancellation merely requests close.
+        state = 2;
+        return true;
+    }
+
+    /** Transfers a pinned direct snapshot; zero means the existing copy path remains necessary. */
+    public final int tryTransferNativeResponse() {
+        if (!hit() || !NativeRedisBridge.supportsBorrowedSnapshotResponse()) return 0;
+        beginWrite();
+        try {
+            ByteBuffer buffer = nativeBuffer();
+            if (buffer == null) {
+                if (finishWrite(false)) release();
+                return 0;
+            }
+            int offset = nativeOffset();
+            // A single native owner reference also roots temporary direct buffers.
+            transferredBuffer = buffer;
+            // Publish ownership before JNI: even an immediate native drop can release once.
+            // The writer alone owns states 1/3; concurrent close cannot release either state.
+            state = 4;
+            int id = NativeRedisBridge.borrowedPinnedSnapshotResponse(buffer, offset, length, this);
+            if (id <= 0) throw new RedisCacheException("Native snapshot registration failed");
+            return id;
+        } catch (RuntimeException | Error failure) {
+            // Validation may fail before Rust creates an owner; a native failure may already
+            // have called back. Both paths converge on the same exactly-once release.
+            if ((int) STATE.getAndSet(this, 2) != 2) {
+                try { release(); } finally { transferredBuffer = null; }
+            }
+            throw failure;
+        }
+    }
+
+    // Called only by the native body owner, including registration failure and abandoned responses.
+    @SuppressWarnings("unused")
+    private void releaseTransferred() {
+        if (STATE.compareAndSet(this, 4, 2)) {
+            try { release(); } finally { transferredBuffer = null; }
+        }
+    }
+
     @Override public final void close() {
         for (;;) {
-            int current = (int) STATE.getVolatile(this);
+            int current = state;
             if (current >= 2) return;
             if (STATE.compareAndSet(this, current, current == 0 ? 2 : 3)) {
                 if (current == 0) release();

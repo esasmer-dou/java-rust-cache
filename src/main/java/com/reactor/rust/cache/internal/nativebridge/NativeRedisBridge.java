@@ -7,6 +7,7 @@ import com.reactor.rust.cache.core.RedisCacheException;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.file.Path;
+import java.nio.ByteBuffer;
 import java.util.Locale;
 import java.util.concurrent.CompletableFuture;
 
@@ -28,7 +29,27 @@ public final class NativeRedisBridge {
     }
 
     public static int createClient(RustCacheConfig config) {
-        int abiVersion = nativeAbiVersionOrLegacy();
+        int abiVersion = 0;
+        UnsatisfiedLinkError abiProbeFailure = null;
+        try {
+            abiVersion = nativeAbiVersion();
+        } catch (UnsatisfiedLinkError unavailable) {
+            // Pre-versioned Redis libraries may still provide the legacy constructor.
+            abiProbeFailure = unavailable;
+        }
+        try {
+            return createClient(config, abiVersion);
+        } catch (UnsatisfiedLinkError failure) {
+            if (abiProbeFailure != null) failure.addSuppressed(abiProbeFailure);
+            throw new RedisCacheException(
+                    "Cannot link native Redis client constructor; reported Redis ABI: " + describeAbi(abiVersion)
+                            + ". Use rust_hyper with Redis exports and load REST/cache bridges in the same defining "
+                            + "classloader. Legacy READ_WRITE requires a working legacy Redis constructor.",
+                    failure);
+        }
+    }
+
+    private static int createClient(RustCacheConfig config, int abiVersion) {
         int id;
         if (abiVersion >= REDIS_ACCESS_MODE_ABI_VERSION) {
             id = nativeCreateClientWithTopologyV4(
@@ -58,7 +79,7 @@ public final class NativeRedisBridge {
             throw new RedisCacheException(
                     "Redis access-mode=" + config.accessMode().wireValue()
                             + " requires rust_hyper Redis ABI " + REDIS_ACCESS_MODE_ABI_VERSION
-                            + " or newer. Loaded Redis ABI version: " + abiVersion);
+                            + " or newer. Loaded Redis ABI version: " + describeAbi(abiVersion));
         } else if (abiVersion >= REDIS_SENTINEL_MASTER_CHECK_ABI_VERSION) {
             id = nativeCreateClientWithTopologyV3(
                     config.topology().wireValue(),
@@ -87,7 +108,7 @@ public final class NativeRedisBridge {
                 throw new RedisCacheException(
                         "Redis Sentinel topology requires rust_hyper native ABI "
                                 + REDIS_SENTINEL_MASTER_CHECK_ABI_VERSION
-                                + " or newer for configurable master refresh. Loaded ABI version: " + abiVersion);
+                                + " or newer for configurable master refresh. Loaded ABI version: " + describeAbi(abiVersion));
             }
             id = nativeCreateClientWithTopology(
                     config.topology().wireValue(),
@@ -116,7 +137,7 @@ public final class NativeRedisBridge {
                         "Redis " + config.topology().wireValue()
                                 + " topology requires rust_hyper native ABI "
                                 + REDIS_TOPOLOGY_ABI_VERSION
-                                + " or newer. Loaded ABI version: " + abiVersion);
+                                + " or newer. Loaded ABI version: " + describeAbi(abiVersion));
             }
             id = nativeCreateClient(
                     config.host(),
@@ -139,11 +160,16 @@ public final class NativeRedisBridge {
         return id;
     }
 
-    private static int nativeAbiVersionOrLegacy() {
+    private static String describeAbi(int abiVersion) {
+        return abiVersion == 0 ? "unknown (ABI export unavailable; legacy ABI not verified)"
+                : Integer.toString(abiVersion);
+    }
+
+    private static int nativeAbiVersionOrUnknown() {
         try {
             return nativeAbiVersion();
         } catch (UnsatisfiedLinkError ignored) {
-            return 1;
+            return 0;
         }
     }
 
@@ -201,6 +227,50 @@ public final class NativeRedisBridge {
         return nativeMget(clientId, keys);
     }
 
+    public static int getDeferredJson(int clientId, String key, int miss, int stale, int error,
+                                      long freshUntilMillis, boolean serveStale, boolean staleHeader) {
+        if (!DeferredSupport.AVAILABLE) {
+            throw new RedisCacheException("Deferred Redis HTTP reads require a native runtime with nativeSupportsDeferredJson; update the native library together with java-rust-cache");
+        }
+        return nativeGetDeferredJson(clientId, key, miss, stale, error, freshUntilMillis, serveStale, staleHeader);
+    }
+
+    private static final class DeferredSupport {
+        private static final boolean AVAILABLE = available();
+        private static boolean available() {
+            try { return nativeSupportsDeferredJson(); }
+            catch (UnsatisfiedLinkError unsupported) { return false; }
+        }
+    }
+
+    private static native boolean nativeSupportsDeferredJson();
+
+    public static int registerDeferredVersion(int clientId, String namespace, long cacheMillis,
+                                              long maxAgeMillis, boolean serveStale) {
+        try {
+            return nativeRegisterDeferredVersion(clientId, namespace, cacheMillis, maxAgeMillis, serveStale);
+        } catch (UnsatisfiedLinkError unsupported) {
+            throw new RedisCacheException("Native snapshot reads require coordinated java-rust-cache and native library updates", unsupported);
+        }
+    }
+
+    public static int getDeferredVersionedJsonById(int clientId, int planId, long id,
+            int miss, int notReady, int stale, int error, boolean staleHeader) {
+        return nativeGetDeferredVersionedJsonById(clientId, planId, id,
+                miss, notReady, stale, error, staleHeader);
+    }
+
+    public static native void nativeInvalidateDeferredVersion(int clientId, int planId);
+    public static native int nativeGetDeferredVersionedJson(int clientId, int planId, String suffix,
+            int miss, int notReady, int stale, int error, boolean staleHeader);
+    private static native int nativeGetDeferredVersionedJsonById(int clientId, int planId, long id,
+            int miss, int notReady, int stale, int error, boolean staleHeader);
+    private static native int nativeRegisterDeferredVersion(int clientId, String namespace,
+            long cacheMillis, long maxAgeMillis, boolean serveStale);
+
+    private static native int nativeGetDeferredJson(int clientId, String key, int miss, int stale, int error,
+                                                    long freshUntilMillis, boolean serveStale, boolean staleHeader);
+
     public static boolean exists(int clientId, String key) {
         return nativeExists(clientId, key);
     }
@@ -253,6 +323,88 @@ public final class NativeRedisBridge {
         return nativeBeginSnapshot(clientId, key, owner, fence, ttl);
     }
 
+    public static boolean supportsOwnedSnapshotBatch() { return OwnedSnapshotSupport.AVAILABLE; }
+
+    public static boolean supportsOwnedSnapshotDirect() { return OwnedSnapshotDirectSupport.AVAILABLE; }
+
+    public static boolean supportsOwnedSnapshotPlan() { return OwnedSnapshotPlanSupport.AVAILABLE; }
+
+    private static final class OwnedSnapshotPlanSupport {
+        static final boolean AVAILABLE = probe();
+        private static boolean probe() {
+            try { return nativeOwnedSnapshotPlanVersion() == 1; }
+            catch (UnsatisfiedLinkError legacy) { return false; }
+        }
+    }
+
+    public static void putOwnedSnapshotPlan(int clientId, long batch, int kind, long id,
+            String name, String value, int planId, ByteBuffer packet, int length) {
+        nativeOwnedSnapshotPutPlan(clientId, batch, kind, id, name, value, planId, packet, length);
+    }
+
+    private static final class OwnedSnapshotDirectSupport {
+        static final boolean AVAILABLE = probe();
+        private static boolean probe() {
+            try { return nativeOwnedSnapshotDirectVersion() == 1; }
+            catch (UnsatisfiedLinkError legacy) { return false; }
+        }
+    }
+
+    public static boolean supportsBorrowedSnapshotResponse() { return BorrowedSnapshotSupport.AVAILABLE; }
+
+    private static final class BorrowedSnapshotSupport {
+        static final boolean AVAILABLE = available();
+        private static boolean available() {
+            try { return nativeBorrowedSnapshotVersion() == 1; }
+            catch (UnsatisfiedLinkError ignored) { return false; }
+        }
+    }
+
+    public static int borrowedSnapshotResponse(ByteBuffer buffer, int offset, int length, Object owner) {
+        return nativeBorrowedSnapshotResponse(buffer, offset, length, owner);
+    }
+
+    private static final class PinnedSnapshotSupport {
+        static final boolean AVAILABLE = available();
+        private static boolean available() {
+            try { return nativeBorrowedPinnedSnapshotVersion() == 1; }
+            catch (UnsatisfiedLinkError legacy) { return false; }
+        }
+    }
+
+    public static int borrowedPinnedSnapshotResponse(ByteBuffer buffer, int offset, int length, Object owner) {
+        return PinnedSnapshotSupport.AVAILABLE
+                ? nativeBorrowedPinnedSnapshotResponse(buffer, offset, length, owner)
+                : nativeBorrowedSnapshotResponse(buffer, offset, length, owner);
+    }
+
+    private static final class OwnedSnapshotSupport {
+        static final boolean AVAILABLE = probe();
+        private static boolean probe() {
+            try { return nativeOwnedSnapshotVersion() == 1; }
+            catch (UnsatisfiedLinkError legacy) { return false; }
+        }
+    }
+
+    public static long createOwnedSnapshot(int clientId, String namespace, String version, long ttl, int count) {
+        return nativeCreateOwnedSnapshot(clientId, namespace, version, ttl, count);
+    }
+
+    public static void putOwnedSnapshot(int clientId, long batch, int kind, long id, String name, String value, byte[] json) {
+        nativeOwnedSnapshotPut(clientId, batch, kind, id, name, value, json);
+    }
+
+    public static void putOwnedSnapshotDirect(int clientId, long batch, int kind, long id,
+            String name, String value, ByteBuffer json, int offset, int length) {
+        nativeOwnedSnapshotPutDirect(clientId, batch, kind, id, name, value, json, offset, length);
+    }
+
+    public static int commitOwnedSnapshot(int clientId, long batch, String key, String owner, long fence) {
+        return nativeCommitOwnedSnapshot(clientId, batch, key, owner, fence);
+    }
+
+    public static void closeOwnedSnapshot(int clientId, long batch) { nativeCloseOwnedSnapshot(clientId, batch); }
+
     public static int commitSnapshot(int clientId, String key, String owner, String current, long fence,
                                      String version, long ttl, String[] keys, byte[][] values) {
         return nativeCommitSnapshot(clientId, key, owner, current, fence, version, ttl, keys, values);
@@ -261,6 +413,35 @@ public final class NativeRedisBridge {
     public static boolean renewLock(int clientId, String key, String ownerToken, long ttlMillis) {
         return nativeRenewLock(clientId, key, ownerToken, ttlMillis);
     }
+
+    public static long startLeaseRenewal(int clientId, String key, String owner, long ttlMillis) {
+        if (LeaseRenewalSupport.VERSION != 2) {
+            throw new RedisCacheException("Native lease renewal requires Redis ABI-6 renewal extension version 2");
+        }
+        return nativeStartLeaseRenewal(clientId, key, owner, ttlMillis);
+    }
+
+    public static boolean leaseRenewalValid(long handle) { return nativeLeaseRenewalValid(handle); }
+
+    public static boolean stopLeaseRenewal(long handle) { return nativeStopLeaseRenewal(handle); }
+
+    public static void requireExternalLeaseControlThread() {
+        if (LeaseRenewalSupport.VERSION >= 2) nativeCheckLeaseControlThread();
+    }
+
+    private static final class LeaseRenewalSupport {
+        static final int VERSION = probe();
+        private static int probe() {
+            try { return nativeLeaseRenewalVersion(); }
+            catch (UnsatisfiedLinkError legacy) { return 0; }
+        }
+    }
+
+    private static native int nativeLeaseRenewalVersion();
+    private static native void nativeCheckLeaseControlThread();
+    private static native long nativeStartLeaseRenewal(int clientId, String key, String owner, long ttlMillis);
+    private static native boolean nativeLeaseRenewalValid(long handle);
+    private static native boolean nativeStopLeaseRenewal(long handle);
 
     public static boolean releaseLock(int clientId, String key, String ownerToken) {
         return nativeReleaseLock(clientId, key, ownerToken);
@@ -272,18 +453,19 @@ public final class NativeRedisBridge {
             long fencingToken,
             String version,
             long ttlMillis) {
-        int abiVersion = nativeAbiVersionOrLegacy();
+        int abiVersion = nativeAbiVersionOrUnknown();
         if (abiVersion < REDIS_FENCED_PUBLISH_ABI_VERSION) {
             throw new RedisCacheException(
                     "Fenced snapshot publishing requires rust_hyper Redis ABI "
                             + REDIS_FENCED_PUBLISH_ABI_VERSION
-                            + " or newer. Loaded Redis ABI version: " + abiVersion
+                            + " or newer. Loaded Redis ABI version: " + describeAbi(abiVersion)
             );
         }
         return nativePublishFencedVersion(clientId, currentKey, fencingToken, version, ttlMillis);
     }
 
     public static void closeClient(int clientId) {
+        requireExternalLeaseControlThread();
         try {
             nativeCloseClient(clientId);
         } finally {
@@ -306,12 +488,12 @@ public final class NativeRedisBridge {
     }
 
     private static void requireAsyncAbi() {
-        int abiVersion = nativeAbiVersionOrLegacy();
+        int abiVersion = nativeAbiVersionOrUnknown();
         if (abiVersion < REDIS_ASYNC_GET_ABI_VERSION) {
             throw new RedisCacheException(
                     "Async Redis reads require rust_hyper Redis ABI "
                             + REDIS_ASYNC_GET_ABI_VERSION
-                            + " or newer. Loaded Redis ABI version: " + abiVersion
+                            + " or newer. Loaded Redis ABI version: " + describeAbi(abiVersion)
             );
         }
     }
@@ -369,20 +551,7 @@ public final class NativeRedisBridge {
     }
 
     private static boolean loadFrameworkNativeBridge(ClassLoader loader) {
-        if (loader == null) {
-            return false;
-        }
-        try {
-            Class.forName("com.reactor.rust.bridge.NativeBridge", true, loader);
-            return true;
-        } catch (ClassNotFoundException ignored) {
-            return false;
-        } catch (LinkageError e) {
-            throw new RedisCacheException(
-                    "rust-java-rest NativeBridge was found but failed to initialize. "
-                            + "Use a rust-java-rest/native binary version that exports java-rust-cache JNI symbols.",
-                    e);
-        }
+        return NativeRedisLibraryLoader.loadFrameworkNativeBridge(NativeRedisBridge.class.getClassLoader(), loader);
     }
 
     private static UnsatisfiedLinkError loadPackagedNativeLibrary() {
@@ -587,6 +756,22 @@ public final class NativeRedisBridge {
     private static native boolean nativeAcquireLock(int clientId, String key, String ownerToken, long ttlMillis);
 
     private static native int nativeSnapshotBatchVersion();
+    private static native int nativeOwnedSnapshotVersion();
+    private static native int nativeOwnedSnapshotDirectVersion();
+    private static native int nativeOwnedSnapshotPlanVersion();
+    private static native void nativeOwnedSnapshotPutPlan(int clientId, long batch, int kind, long id,
+            String name, String value, int planId, ByteBuffer packet, int length);
+    private static native int nativeBorrowedSnapshotVersion();
+    private static native int nativeBorrowedSnapshotResponse(ByteBuffer buffer, int offset, int length, Object owner);
+    private static native int nativeBorrowedPinnedSnapshotVersion();
+    private static native int nativeBorrowedPinnedSnapshotResponse(ByteBuffer buffer, int offset, int length, Object owner);
+    private static native long nativeCreateOwnedSnapshot(int clientId, String namespace, String version, long ttl, int count);
+    private static native void nativeOwnedSnapshotPut(int clientId, long batch, int kind, long id,
+            String name, String value, byte[] json);
+    private static native void nativeOwnedSnapshotPutDirect(int clientId, long batch, int kind, long id,
+            String name, String value, ByteBuffer json, int offset, int length);
+    private static native int nativeCommitOwnedSnapshot(int clientId, long batch, String key, String owner, long fence);
+    private static native void nativeCloseOwnedSnapshot(int clientId, long batch);
     private static native long nativeBeginSnapshot(int clientId, String key, String owner, String fence, long ttl);
     private static native int nativeCommitSnapshot(int clientId, String key, String owner, String current,
             long fence, String version, long ttl, String[] keys, byte[][] values);

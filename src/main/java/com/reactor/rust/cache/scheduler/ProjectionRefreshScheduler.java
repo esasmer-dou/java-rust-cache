@@ -30,6 +30,7 @@ public final class ProjectionRefreshScheduler implements AutoCloseable {
     private final boolean phaseAnchored;
     private final CountDownLatch firstRunDone;
     private final long firstRunTimeoutMillis;
+    private final long shutdownTimeoutMillis;
     private final ConcurrentHashMap<String, ProjectionRuntimeState> runtimeStates = new ConcurrentHashMap<>();
     private final java.util.Set<String> firstRunRecorded = ConcurrentHashMap.newKeySet();
     private final AtomicReference<Throwable> firstRunFailure = new AtomicReference<>();
@@ -44,6 +45,7 @@ public final class ProjectionRefreshScheduler implements AutoCloseable {
         this.phaseAnchored = builder.phaseAnchored;
         this.firstRunDone = new CountDownLatch(schedules.size());
         this.firstRunTimeoutMillis = builder.firstRunTimeoutMillis;
+        this.shutdownTimeoutMillis = builder.shutdownTimeoutMillis;
         for (ProjectionSchedule schedule : schedules) {
             runtimeStates.put(schedule.projection(), new ProjectionRuntimeState(schedule.projection()));
         }
@@ -173,9 +175,19 @@ public final class ProjectionRefreshScheduler implements AutoCloseable {
         if (closed.compareAndSet(false, true)) {
             executor.shutdownNow();
         }
+        try {
+            if (!executor.awaitTermination(shutdownTimeoutMillis, TimeUnit.MILLISECONDS)) {
+                throw new RedisCacheException("Projection callbacks did not stop within "
+                        + shutdownTimeoutMillis + " ms; their resources must remain open");
+            }
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw new RedisCacheException("Interrupted while draining projection callbacks", interrupted);
+        }
     }
 
     private void safeRefresh(ProjectionSchedule schedule) {
+        if (closed.get()) return;
         ProjectionRuntimeState state = runtimeStates.get(schedule.projection());
         state.start();
         Throwable failure = null;
@@ -364,6 +376,7 @@ public final class ProjectionRefreshScheduler implements AutoCloseable {
         private long schedulerThreadStackBytes = 256L * 1024L;
         private String threadNamePrefix = "cache-writer";
         private long firstRunTimeoutMillis = 60_000L;
+        private long shutdownTimeoutMillis = 5_000L;
         private ProjectionRefreshObserver observer = ProjectionRefreshObserver.console();
 
         private Builder() {}
@@ -417,6 +430,14 @@ public final class ProjectionRefreshScheduler implements AutoCloseable {
                 throw new IllegalArgumentException("firstRunTimeoutMillis must be positive");
             }
             this.firstRunTimeoutMillis = firstRunTimeoutMillis;
+            return this;
+        }
+
+        public Builder shutdownTimeoutMillis(long shutdownTimeoutMillis) {
+            if (shutdownTimeoutMillis <= 0) {
+                throw new IllegalArgumentException("shutdownTimeoutMillis must be positive");
+            }
+            this.shutdownTimeoutMillis = shutdownTimeoutMillis;
             return this;
         }
 

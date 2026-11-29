@@ -91,7 +91,21 @@ def verify_packaged_native_artifacts(root, checkout, manifest):
         if not isinstance(downloads, list) or not downloads or not any(
                 isinstance(item, dict) and item.get("file") == artifact["primary"] for item in downloads):
             raise ValueError("Runtime downloads must be nonempty and include the primary JAR")
+        candidates = [item["file"] for item in artifact.get("attached", []) if item["classifier"] == "rest-redis"]
+        if len(candidates) > 1:
+            raise ValueError("At most one cache rest-redis JAR may be attached")
+        if candidates:
+            candidate = candidates[0]
+            if candidate not in manifest["files"]:
+                raise ValueError("Cache rest-redis JAR without a recorded checksum")
+            if not any(isinstance(item, dict) and item.get("file") == candidate for item in downloads):
+                raise ValueError("Cache rest-redis JAR is missing from downloads")
+            candidate_jar = checked(root, candidate)
+            candidate_contract = checked(checkout, ".github/native-provenance-rest-redis.properties")
         subprocess.run(["java", str(verifier), str(runtime), str(contract)], cwd=checkout, check=True, timeout=120)
+        if candidates:
+            subprocess.run(["java", str(verifier), str(candidate_jar), str(candidate_contract)],
+                           cwd=checkout, check=True, timeout=120)
 
 
 def main():

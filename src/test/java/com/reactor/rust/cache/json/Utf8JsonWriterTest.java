@@ -6,6 +6,56 @@ import java.util.Random;
 import static org.junit.jupiter.api.Assertions.*;
 
 class Utf8JsonWriterTest {
+    @Test void preparedLiteralsKeepRawUtf8BytesAndAreReusableAcrossBuffers() {
+        for (String text : new String[]{"", "{\"name\":", "\"\\\r\n\u0000", "\u0130stanbul \ud83d\ude80",
+                "\ud800x\udc00", "\ud800\ud800", "\udc00\udc00"}) {
+            var literal = Utf8JsonWriter.literal(text);
+            var first = new Utf8JsonBuffer(0, 128);
+            var second = new Utf8JsonBuffer(0, 128).append('[');
+            assertSame(first, literal.appendTo(first));
+            byte[] saved = first.toByteArray();
+            assertArrayEquals(text.getBytes(StandardCharsets.UTF_8), saved);
+            first.reset(1).append('x');
+            if (saved.length != 0) saved[0] ^= 1;
+            assertArrayEquals(("[" + text + "]").getBytes(StandardCharsets.UTF_8),
+                    literal.appendTo(second).append(']').toByteArray());
+            assertArrayEquals(("x" + text).getBytes(StandardCharsets.UTF_8), literal.appendTo(first).toByteArray());
+        }
+    }
+
+    @Test void preparedLiteralPreservesSurrogatePairsAcrossBothBoundaries() {
+        for (String text : new String[]{"", ":", "\udc00", "\ud800", "\udc00\ud800", "\udc00x\ud800",
+                "\udc00\ud800\ud800", "\ud83d\ude80"}) {
+            var literal = Utf8JsonWriter.literal(text);
+            for (String before : new String[]{"a", "a\ud83d"}) {
+                for (String after : new String[]{"b", "\ude80b"}) {
+                    byte[] expected = (before + text + after).getBytes(StandardCharsets.UTF_8);
+                    var out = new Utf8JsonBuffer(0, expected.length).append(before);
+                    assertArrayEquals(expected, literal.appendTo(out).append(after).toByteArray());
+                }
+            }
+        }
+    }
+
+    @Test void preparedLiteralChecksEncodedByteLimitAtPreparationAndAtAppend() {
+        assertThrows(NullPointerException.class, () -> Utf8JsonWriter.literal(null));
+        assertThrows(IllegalStateException.class, () -> Utf8JsonWriter.literal("x".repeat(16_385)));
+        String exact = "\u011f".repeat(8192);
+        assertArrayEquals(exact.getBytes(StandardCharsets.UTF_8),
+                Utf8JsonWriter.literal(exact).appendTo(new Utf8JsonBuffer(0, 16_384)).toByteArray());
+        assertThrows(IllegalStateException.class, () -> Utf8JsonWriter.literal(exact + "x"));
+        assertThrows(IllegalStateException.class, () -> Utf8JsonWriter.literal("\udc00" + exact + "\ud800"));
+        String edges = "\udc00" + "\u011f".repeat(8191) + "\ud800";
+        assertArrayEquals(edges.getBytes(StandardCharsets.UTF_8),
+                Utf8JsonWriter.literal(edges).appendTo(new Utf8JsonBuffer(0, 16_384)).toByteArray());
+
+        var bounded = new Utf8JsonBuffer(0, 5).append('x').append('\ud83d');
+        assertThrows(IllegalStateException.class, () -> Utf8JsonWriter.literal("abcd").appendTo(bounded));
+        assertArrayEquals("x\ud83d\ude80".getBytes(StandardCharsets.UTF_8), bounded.append('\ude80').toByteArray());
+        var shortPair = new Utf8JsonBuffer(0, 3).append('\ud83d');
+        assertThrows(IllegalStateException.class, () -> Utf8JsonWriter.literal("\ude80").appendTo(shortPair));
+    }
+
     static final class Prepared extends Utf8JsonWriter {
         final JsonField text;
         final JsonField number = key("n");
@@ -86,5 +136,44 @@ class Utf8JsonWriterTest {
         full.append("abc").append('\ud800');
         assertArrayEquals("abc?".getBytes(StandardCharsets.UTF_8), full.toByteArray());
         assertThrows(IllegalStateException.class, () -> full.append('d'));
+    }
+
+    @Test void characterAndStringPathsMatchThroughGrowthAndSurrogateBoundaries() {
+        var random = new Random(93);
+        for (int sample = 0; sample < 128; sample++) {
+            var text = new StringBuilder("ascii-prefix-");
+            for (int i = 0; i < 128; i++) text.append((char) random.nextInt(65536));
+            text.append("-suffix-\ud83d\ude80");
+            String value = text.toString();
+            byte[] expected = value.getBytes(StandardCharsets.UTF_8);
+            var characters = new Utf8JsonBuffer(0, expected.length);
+            for (int i = 0; i < value.length(); i++) characters.append(value.charAt(i));
+            assertArrayEquals(expected, characters.toByteArray());
+            assertArrayEquals(expected, new Utf8JsonBuffer(0, expected.length).append(value).toByteArray());
+            assertThrows(IllegalStateException.class, () -> characters.append('x'));
+            assertArrayEquals(expected, characters.toByteArray());
+        }
+    }
+
+    @Test void quotedSinglePassMatchesEveryUtf16CodeUnitAndExactByteLimit() {
+        var all = new StringBuilder(65536);
+        for (int ch = 0; ch <= Character.MAX_VALUE; ch++) all.append((char) ch);
+        assertArrayEquals(new Old().write(all.toString(), 42), new New().write(all.toString(), 42));
+        for (String value : new String[]{null, "", "ascii", "İıÇçĞğÖöÜü", "\ud83d\ude80",
+                "\ud800x\udc00", "\u0000\b\f\n\r\t\"\\"}) {
+            var reference = new JsonWriter() {
+                byte[] encode() { var out = json(16); quote(out, value); return utf8(out); }
+            };
+            byte[] expected = reference.encode();
+            var exact = new Utf8JsonBuffer(0, expected.length);
+            assertArrayEquals(expected, exact.appendQuoted(value).toByteArray());
+            for (int limit = 1; limit < expected.length; limit++) {
+                var bounded = new Utf8JsonBuffer(0, limit);
+                assertThrows(IllegalStateException.class, () -> bounded.appendQuoted(value));
+            }
+        }
+        var pending = new Utf8JsonBuffer(0, 32).append('\ud83d');
+        assertArrayEquals("?\"?\"".getBytes(StandardCharsets.UTF_8),
+                pending.appendQuoted("\ude80").toByteArray());
     }
 }

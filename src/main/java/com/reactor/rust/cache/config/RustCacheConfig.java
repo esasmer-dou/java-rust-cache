@@ -89,7 +89,8 @@ public final class RustCacheConfig {
         builder.writeConnections(readInt(properties, "write-connections", builder.writeConnections));
         builder.maxReadInflight(readInt(properties, "max-read-inflight", builder.maxReadInflight));
         builder.maxWriteInflight(readInt(properties, "max-write-inflight", builder.maxWriteInflight));
-        String batch = readString(properties, "snapshot-batch-enabled", "false").trim();
+        // Default on since the 2026-11-29 paired reader-under-live-writer measurement (P01); "false" keeps byte[].
+        String batch = readString(properties, "snapshot-batch-enabled", "true").trim();
         if (!"true".equalsIgnoreCase(batch) && !"false".equalsIgnoreCase(batch)) {
             throw new IllegalArgumentException(PROPERTY_PREFIX + "snapshot-batch-enabled must be true or false");
         }
@@ -286,7 +287,7 @@ public final class RustCacheConfig {
         private int writeConnections = 2;
         private int maxReadInflight = 128;
         private int maxWriteInflight = 64;
-        private boolean snapshotBatchEnabled;
+        private boolean snapshotBatchEnabled = true;
         private int maxResponseBytes = 1024 * 1024;
         private int clusterMaxRedirects = 5;
         private int topologyRefreshMs = 30_000;

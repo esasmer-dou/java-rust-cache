@@ -90,6 +90,36 @@ class NativeCacheProvenanceTest {
                 () -> NativeCacheProvenance.verifyPackagedBinary(resource, "linux-x64", file, 6));
     }
 
+    @Test
+    void acceptsOnlyExplicitRestRedisCandidateMetadata() {
+        byte[] binary = {1, 2, 3, 4};
+        String hash = NativeCacheProvenance.sha256(binary);
+        String candidate = """
+                schema=2
+                artifact.variant=rest-redis
+                features=redis
+                rest.abi=29
+                dubbo.abi=0
+                redis.abi=6
+                glowroot.abi=0
+                windows-x64.sha256=%s
+                """.formatted(hash);
+        assertEquals(hash, NativeCacheProvenance.verifyPackagedBinary(
+                manifestLoader(candidate), "windows-x64", binary, 6));
+        for (String invalid : new String[]{
+                candidate.replace("features=redis", "features=redis,outbound"),
+                candidate.replace("features=redis\n", ""),
+                candidate.replace("artifact.variant=rest-redis\n", ""),
+                candidate.replace("artifact.variant=rest-redis", "artifact.variant=full"),
+                candidate.replace("artifact.variant=rest-redis", "artifact.variant=custom"),
+                candidate.replace("rest.abi=29", "rest.abi=28"),
+                candidate.replace("dubbo.abi=0", "dubbo.abi=7"),
+                candidate.replace(hash, "0".repeat(64))}) {
+            assertThrows(RedisCacheException.class, () -> NativeCacheProvenance.verifyPackagedBinary(
+                    manifestLoader(invalid), "windows-x64", binary, 6));
+        }
+    }
+
     private static ClassLoader manifestLoader(String manifest) {
         byte[] bytes = manifest.getBytes(StandardCharsets.ISO_8859_1);
         return new ClassLoader(null) {

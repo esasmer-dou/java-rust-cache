@@ -2,6 +2,7 @@ package com.reactor.rust.cache.lock;
 
 import com.reactor.rust.cache.core.RustCache;
 import com.reactor.rust.cache.core.RedisCacheException;
+import com.reactor.rust.cache.internal.nativebridge.NativeRedisBridge;
 
 import java.security.SecureRandom;
 import java.util.HexFormat;
@@ -19,9 +20,11 @@ import java.util.concurrent.atomic.AtomicLong;
 public final class RustCacheLocks implements AutoCloseable {
 
     private static final AtomicInteger THREAD_SEQUENCE = new AtomicInteger();
+    public static final String NATIVE_RENEWAL_PROPERTY = "reactor.cache.lock.native-renewal";
 
     private final RustCache cache;
     private final ScheduledThreadPoolExecutor renewalExecutor;
+    private final boolean nativeRenewal;
     private final Set<CacheLock> activeLocks = ConcurrentHashMap.newKeySet();
     private final AtomicBoolean closed = new AtomicBoolean();
     private final AtomicLong renewalSchedules = new AtomicLong();
@@ -29,7 +32,12 @@ public final class RustCacheLocks implements AutoCloseable {
     private long sharedIntervalMillis = Long.MAX_VALUE;
 
     public RustCacheLocks(RustCache cache) {
+        this(cache, nativeRenewalEnabled(System.getProperty(NATIVE_RENEWAL_PROPERTY)));
+    }
+
+    RustCacheLocks(RustCache cache, boolean nativeRenewal) {
         this.cache = Objects.requireNonNull(cache, "cache");
+        this.nativeRenewal = nativeRenewal;
         ThreadFactory factory = task -> {
             Thread thread = new Thread(
                     null,
@@ -40,9 +48,15 @@ public final class RustCacheLocks implements AutoCloseable {
             return thread;
         };
         this.renewalExecutor = new ScheduledThreadPoolExecutor(1, factory);
+        this.renewalExecutor.setKeepAliveTime(30, TimeUnit.SECONDS);
+        this.renewalExecutor.allowCoreThreadTimeOut(true);
         this.renewalExecutor.setRemoveOnCancelPolicy(true);
         this.renewalExecutor.setExecuteExistingDelayedTasksAfterShutdownPolicy(false);
         this.renewalExecutor.setContinueExistingPeriodicTasksAfterShutdownPolicy(false);
+    }
+
+    static boolean nativeRenewalEnabled(String configured) {
+        return configured != null && "true".equalsIgnoreCase(configured.trim());
     }
 
     public CacheLock tryAcquire(String name, long ttlMillis) {
@@ -67,7 +81,7 @@ public final class RustCacheLocks implements AutoCloseable {
         if (!acquired) {
             return null;
         }
-        CacheLock lock = new CacheLock(cache, lockKey, ownerToken, activeLocks::remove);
+        CacheLock lock = new CacheLock(cache, lockKey, ownerToken, this::removeActiveLock);
         lock.snapshotFence(fence);
         activeLocks.add(lock);
         if (closed.get()) {
@@ -95,6 +109,10 @@ public final class RustCacheLocks implements AutoCloseable {
 
     private boolean runOnceChecked(String name, long ttlMillis, String fenceKey, ThrowingLockRunnable task) {
         Objects.requireNonNull(task, "task");
+        if (nativeRenewal && (fenceKey == null || !cache.supportsSnapshotBatch())) {
+            throw new RedisCacheException("Native renewal is restricted to standalone fenced snapshot-batch tasks");
+        }
+        if (nativeRenewal) NativeRedisBridge.requireExternalLeaseControlThread();
         CacheLock lock = tryAcquire(name, ttlMillis, fenceKey);
         if (lock == null) {
             return false;
@@ -117,6 +135,10 @@ public final class RustCacheLocks implements AutoCloseable {
     }
 
     private ScheduledFuture<?> startRenewer(CacheLock lock, long ttlMillis) {
+        if (nativeRenewal) {
+            lock.startNativeRenewal(ttlMillis);
+            return null;
+        }
         long intervalMillis = Math.max(1L, ttlMillis / 3L);
         if (ttlMillis >= 300) {
             lock.scheduleRenewal(ttlMillis);
@@ -125,20 +147,25 @@ public final class RustCacheLocks implements AutoCloseable {
         }
         // Tiny leases keep their original per-lock cadence and do not force
         // a manager-wide millisecond wakeup after the short task has ended.
-        renewalSchedules.incrementAndGet();
-        return renewalExecutor.scheduleWithFixedDelay(() -> {
-            try {
-                if (!lock.renew(ttlMillis)) {
+        synchronized (this) {
+            ensureOpen();
+            renewalExecutor.allowCoreThreadTimeOut(false);
+            renewalSchedules.incrementAndGet();
+            return renewalExecutor.scheduleWithFixedDelay(() -> {
+                try {
+                    if (!lock.renew(ttlMillis)) {
+                        lock.markLost();
+                    }
+                } catch (RuntimeException e) {
                     lock.markLost();
                 }
-            } catch (RuntimeException e) {
-                lock.markLost();
-            }
-        }, intervalMillis, intervalMillis, TimeUnit.MILLISECONDS);
+            }, intervalMillis, intervalMillis, TimeUnit.MILLISECONDS);
+        }
     }
 
     private synchronized void startSharedRenewer(long intervalMillis) {
         ensureOpen();
+        renewalExecutor.allowCoreThreadTimeOut(false);
         if (intervalMillis >= sharedIntervalMillis) return;
         if (sharedRenewal != null) sharedRenewal.cancel(false);
         sharedIntervalMillis = intervalMillis;
@@ -148,19 +175,54 @@ public final class RustCacheLocks implements AutoCloseable {
     }
 
     private void renewActiveLocks() {
-        if (activeLocks.isEmpty()) return;
         for (CacheLock lock : activeLocks) {
             // A shared tick can fall just after acquisition. Never renew that
             // fresh lease or block its commit on an unnecessary Redis command.
             // Tick <= ttl/3 leaves at least ttl/3 before expiry for a due lease.
             lock.renewIfDue(System.nanoTime());
         }
+        refreshSharedRenewer();
+    }
+
+    private synchronized void removeActiveLock(CacheLock lock) {
+        activeLocks.remove(lock);
+        refreshSharedRenewer();
+    }
+
+    private synchronized void refreshSharedRenewer() {
+        long interval = Long.MAX_VALUE;
+        if (!closed.get()) {
+            for (CacheLock lock : activeLocks) {
+                interval = Math.min(interval, lock.sharedRenewalIntervalMillis());
+            }
+        }
+        // Only shared renewals can wait beyond keep-alive; raw locks need no worker.
+        // Tiny renewals have <= 99 ms queue delays; a running task owns its worker.
+        renewalExecutor.allowCoreThreadTimeOut(interval == Long.MAX_VALUE);
+        if (interval == sharedIntervalMillis) return;
+        if (sharedRenewal != null) sharedRenewal.cancel(false);
+        sharedRenewal = null;
+        sharedIntervalMillis = Long.MAX_VALUE;
+        if (interval != Long.MAX_VALUE) startSharedRenewer(interval);
     }
 
     long renewalSchedulesForTest() { return renewalSchedules.get(); }
 
+    synchronized long sharedIntervalMillisForTest() { return sharedIntervalMillis; }
+
+    int renewalPoolSizeForTest() { return renewalExecutor.getPoolSize(); }
+
+    int renewalQueueSizeForTest() { return renewalExecutor.getQueue().size(); }
+
+    boolean renewalAllowsCoreTimeoutForTest() { return renewalExecutor.allowsCoreThreadTimeOut(); }
+
+    boolean awaitRenewalTerminationForTest(long timeout, TimeUnit unit) throws InterruptedException {
+        return renewalExecutor.awaitTermination(timeout, unit);
+    }
+
     @Override
     public void close() {
+        if (!closed.get()) NativeRedisBridge.requireExternalLeaseControlThread();
         if (closed.compareAndSet(false, true)) {
             renewalExecutor.shutdownNow();
             for (CacheLock lock : activeLocks) {
@@ -171,6 +233,7 @@ public final class RustCacheLocks implements AutoCloseable {
                 }
             }
             activeLocks.clear();
+            refreshSharedRenewer();
         }
     }
 

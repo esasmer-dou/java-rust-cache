@@ -6,6 +6,7 @@ import com.reactor.rust.cache.core.RustCache;
 import java.time.Clock;
 import java.util.Objects;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.CompletableFuture;
 
 /**
  * Explicit L1 opt-in, leaving VersionedJsonCacheReader and generated/default reader paths unchanged.
@@ -91,6 +92,66 @@ public final class L1VersionedJsonCacheReader implements AutoCloseable {
     }
     public CacheReadSnapshot snapshotMeta() {
         return (CacheReadSnapshot) read("meta".hashCode(), "meta", null, "", null, true);
+    }
+
+    public CompletableFuture<CacheReadResult> getByIdAsync(long id) {
+        return readAsync(id, null, null, null);
+    }
+
+    public CompletableFuture<CacheReadResult> getIndexAsync(String indexName, String value) {
+        String name = VersionedJsonKeys.sanitize(indexName);
+        String sanitized = VersionedJsonKeys.sanitize(value);
+        int hash = 31 * name.hashCode() + ':';
+        for (int i = 0; i < sanitized.length(); i++) hash = 31 * hash + sanitized.charAt(i);
+        return readAsync(hash, name, sanitized, "idx:");
+    }
+
+    public CompletableFuture<CacheReadResult> getMetaAsync() {
+        return readAsync("meta".hashCode(), "meta", null, "");
+    }
+
+    private CompletableFuture<CacheReadResult> readAsync(long key, String text, String tail, String suffix) {
+        Version observed = version.get();
+        if (observed == CLOSED) return CompletableFuture.failedFuture(new IllegalStateException("L1 reader is closed"));
+        long now = clock.millis();
+        if (observed.value() != null && observed.epoch() == l1.epoch()
+                && now >= observed.observedAt() && now < observed.until()) {
+            return readAsync(observed, key, text, tail, suffix);
+        }
+        VersionedRedisSource remote = source;
+        if (remote == null) return CompletableFuture.failedFuture(new IllegalStateException("L1 reader is closed"));
+        return remote.getStringAsync(versionKey).thenApply(encoded -> observeVersion(observed, encoded.orElse(null)))
+                .thenCompose(current -> readAsync(current, key, text, tail, suffix));
+    }
+
+    private CompletableFuture<CacheReadResult> readAsync(Version observed, long key, String text, String tail, String suffix) {
+        if (observed.value() == null) return CompletableFuture.completedFuture(CacheReadResult.cacheNotReady());
+        long now = clock.millis();
+        if (stale(observed, now) && !freshness.serveStale()) return CompletableFuture.completedFuture(CacheReadResult.stale());
+        CacheReadResult.Status status = stale(observed, now) ? CacheReadResult.Status.STALE_HIT : CacheReadResult.Status.HIT;
+        boolean admissible = text == null || (long) text.length() + (tail == null ? 0 : 1L + tail.length()) <= options().maxKeyChars();
+        if (admissible) {
+            CacheReadResult hit = l1.copy(key, text, tail, observed.epoch(), now, status);
+            if (hit != null) return CompletableFuture.completedFuture(hit);
+        }
+        VersionedRedisSource remote = source;
+        if (remote == null) return CompletableFuture.failedFuture(new IllegalStateException("L1 reader is closed"));
+        String prefix = namespace + ":v:" + observed.value() + ':' + (text == null ? "id:" : suffix);
+        String id = text == null ? Long.toString(key) : tail == null ? text : text + ':' + tail;
+        return remote.getVersionedJsonAsync(versionKey, prefix, id).thenApply(result -> {
+            if (!isCurrent(observed)) return CacheReadResult.cacheNotReady();
+            long completedAt = clock.millis();
+            boolean expired = stale(observed, completedAt) || result.isStale();
+            if (expired && !freshness.serveStale()) return CacheReadResult.stale();
+            if (!result.hit()) return result;
+            CacheReadResult.Status delivered = expired ? CacheReadResult.Status.STALE_HIT : CacheReadResult.Status.HIT;
+            byte[] bytes = Objects.requireNonNull(result.bytes(), "source hit bytes");
+            if (admissible) {
+                l1.storeAndBorrow(key, text, tail, observed.epoch(), completedAt, bytes, observed.value(), delivered, null);
+            }
+            if (!isCurrent(observed)) return CacheReadResult.cacheNotReady();
+            return delivered == CacheReadResult.Status.HIT ? CacheReadResult.hit(bytes) : CacheReadResult.staleHit(bytes);
+        });
     }
 
     private static Object deliver(String version, CacheReadResult.Status status, byte[] bytes,
@@ -184,7 +245,11 @@ public final class L1VersionedJsonCacheReader implements AutoCloseable {
         VersionedRedisSource remote = source;
         if (remote == null) throw new IllegalStateException("L1 reader is closed");
         String encoded = remote.getString(versionKey).orElse(null);
-        now = clock.millis();
+        return observeVersion(previous, encoded);
+    }
+
+    private Version observeVersion(Version previous, String encoded) {
+        long now = clock.millis();
         if (encoded != null && encoded.length() > 512) throw new IllegalStateException("Redis version exceeds bound");
         String value = VersionedJsonKeys.decodeCurrentVersion(encoded);
         if (value != null && value.isBlank()) value = null;

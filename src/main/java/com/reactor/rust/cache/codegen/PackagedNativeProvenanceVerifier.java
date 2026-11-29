@@ -34,6 +34,23 @@ public final class PackagedNativeProvenanceVerifier {
             contract = readProperties(input);
         }
         requireEquals(contract, "schema", "2", contractFile.toString());
+        String variant = contract.getProperty("artifact.variant", "full").trim();
+        if (!variant.equals("full") && !variant.equals("rest-redis")) {
+            throw new IllegalStateException("Unsupported native artifact variant: " + variant);
+        }
+        if (variant.equals("rest-redis")) {
+            requireEquals(contract, "rest.abi", "29", "contract");
+            requireEquals(contract, "redis.abi", "6", "contract");
+            requireEquals(contract, "dubbo.abi", "0", "contract");
+            requireEquals(contract, "glowroot.abi", "0", "contract");
+            requireEquals(contract, "features", "redis", "contract");
+        } else {
+            for (String key : contract.stringPropertyNames()) {
+                if (key.endsWith(".abi") && !required(contract, key, "contract").matches("[1-9][0-9]*")) {
+                    throw new IllegalStateException("Invalid ABI contract: " + key);
+                }
+            }
+        }
         TreeMap<String, String> binaries = new TreeMap<>();
         for (String key : contract.stringPropertyNames()) {
             if (key.startsWith("binary.")) {
@@ -50,14 +67,29 @@ public final class PackagedNativeProvenanceVerifier {
             throw new IllegalArgumentException("Contract must declare native binaries and required ABIs");
         }
         try (JarFile jar = new JarFile(runtimeJar.toFile())) {
+            HashSet<String> candidateEntries = new HashSet<>();
+            if (variant.equals("rest-redis")) {
+                candidateEntries.add(ROOT_MANIFEST);
+                candidateEntries.addAll(binaries.values());
+                for (String platform : binaries.keySet()) {
+                    candidateEntries.add("native/" + platform + "/native-provenance.properties");
+                }
+            }
             HashSet<String> seen = new HashSet<>();
             var entries = jar.entries();
             while (entries.hasMoreElements()) {
-                String name = entries.nextElement().getName();
+                JarEntry entry = entries.nextElement();
+                String name = entry.getName();
                 if (name.startsWith("native/") && !seen.add(name)) {
                     throw new IllegalStateException("Duplicate native JAR entry: " + name);
                 }
+                if (variant.equals("rest-redis") && name.startsWith("native/")
+                        && !entry.isDirectory() && !candidateEntries.contains(name)) {
+                    throw new IllegalStateException("Unexpected REST+Redis native JAR entry: " + name);
+                }
             }
+            String candidateRevision = null;
+            String candidateVersion = null;
             for (var binary : binaries.entrySet()) {
                 String platform = binary.getKey();
                 JarEntry nativeEntry = requiredEntry(jar, binary.getValue());
@@ -73,6 +105,22 @@ public final class PackagedNativeProvenanceVerifier {
                     manifest = readProperties(input);
                 }
                 requireEquals(manifest, "schema", "2", selected);
+                if (!variant.equals(manifest.getProperty("artifact.variant", "full").trim())) {
+                    throw new IllegalStateException(selected + ": native artifact variant mismatch");
+                }
+                if (variant.equals("rest-redis")) {
+                    requireEquals(manifest, "features", "redis", selected);
+                    if (candidateRevision == null) {
+                        candidateRevision = required(manifest, "source.revision", selected);
+                        candidateVersion = required(manifest, "crate.version", selected);
+                    }
+                    requireEquals(manifest, "source.revision", candidateRevision, selected);
+                    requireEquals(manifest, "crate.version", candidateVersion, selected);
+                    String platformRevision = platform + ".source.revision";
+                    if (manifest.containsKey(platformRevision)) {
+                        requireEquals(manifest, platformRevision, candidateRevision, selected);
+                    }
+                }
                 for (String key : contract.stringPropertyNames()) {
                     if (key.endsWith(".abi") || key.equals(platform + ".glibc-minimum")) {
                         requireEquals(manifest, key, required(contract, key, contractFile.toString()), selected);

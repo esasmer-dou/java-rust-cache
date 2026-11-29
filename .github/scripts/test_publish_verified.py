@@ -30,6 +30,83 @@ class ReleaseValidationTest(unittest.TestCase):
                                    "downloads": [{"file": "cache.jar", "name": "java-rust-cache-1.0.0.jar"}]}]}
         return root, checkout, verifier, contract, runtime, manifest
 
+    def prepare_candidate_gate(self, directory):
+        root, checkout, verifier, contract, runtime, manifest = self.prepare_native_gate(directory)
+        candidate_contract = checkout / '.github/native-provenance-rest-redis.properties'
+        candidate_contract.write_text('fixture')
+        candidate = root / 'cache-rest-redis.jar'
+        candidate.write_bytes(b'fixture candidate jar')
+        manifest['files'][candidate.name] = digest(candidate)
+        artifact = manifest['artifacts'][0]
+        artifact['attached'] = [dict(file=candidate.name, classifier='rest-redis')]
+        artifact['downloads'].append(dict(file=candidate.name, name='java-rust-cache-1.0.0-rest-redis.jar'))
+        return root, checkout, verifier, contract, runtime, candidate_contract, candidate, manifest
+
+    def test_rest_redis_attachment_uses_candidate_contract_after_full_gate(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root, checkout, verifier, contract, runtime, candidate_contract, candidate, manifest = \
+                self.prepare_candidate_gate(directory)
+            with mock.patch.object(publisher.subprocess, 'run') as run:
+                publisher.verify_packaged_native_artifacts(root, checkout, manifest)
+            self.assertEqual(run.call_args_list, [
+                mock.call(['java', str(verifier), str(runtime), str(contract)],
+                          cwd=checkout, check=True, timeout=120),
+                mock.call(['java', str(verifier), str(candidate), str(candidate_contract)],
+                          cwd=checkout, check=True, timeout=120)])
+
+    def test_rest_redis_attachment_rejects_incomplete_or_duplicate_inventory(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root, checkout, _, _, _, _, _, manifest = self.prepare_candidate_gate(directory)
+            cases = []
+            missing_checksum = copy.deepcopy(manifest)
+            del missing_checksum['files']['cache-rest-redis.jar']
+            cases.append((missing_checksum, 'recorded checksum'))
+            missing_download = copy.deepcopy(manifest)
+            missing_download['artifacts'][0]['downloads'] = [dict(file='cache.jar')]
+            cases.append((missing_download, 'missing from downloads'))
+            duplicate = copy.deepcopy(manifest)
+            duplicate['artifacts'][0]['attached'].append(dict(file='cache-rest-redis.jar', classifier='rest-redis'))
+            cases.append((duplicate, 'At most one'))
+            for candidate, message in cases:
+                with self.subTest(message=message), mock.patch.object(publisher.subprocess, 'run') as run:
+                    with self.assertRaisesRegex(ValueError, message):
+                        publisher.verify_packaged_native_artifacts(root, checkout, candidate)
+                    run.assert_not_called()
+
+    def test_rest_redis_attachment_requires_jar_and_candidate_contract(self):
+        for missing in ('cache-rest-redis.jar', 'checkout/.github/native-provenance-rest-redis.properties'):
+            with self.subTest(missing=missing), tempfile.TemporaryDirectory() as directory:
+                root, checkout, _, _, _, _, _, manifest = self.prepare_candidate_gate(directory)
+                (root / missing).unlink()
+                with mock.patch.object(publisher.subprocess, 'run') as run:
+                    with self.assertRaisesRegex(ValueError, 'Invalid release path'):
+                        publisher.verify_packaged_native_artifacts(root, checkout, manifest)
+                    run.assert_not_called()
+
+    def test_candidate_gate_failure_precedes_any_remote_publication_action(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root, checkout, _, _, _, _, _, manifest = self.prepare_candidate_gate(directory)
+            bundle = root / 'distribution.zip'
+            with zipfile.ZipFile(bundle, 'w') as archive:
+                for name in manifest['files']:
+                    archive.write(root / name, name)
+            environment = dict(GITHUB_REPOSITORY='owner/java-rust-cache', GITHUB_SHA='commit',
+                               RELEASE_VERSION='1.0.0', RELEASE_BUNDLE=str(bundle),
+                               RELEASE_BUNDLE_SHA256=digest(bundle))
+            failure = subprocess.CalledProcessError(1, 'java')
+            with mock.patch.dict(publisher.os.environ, environment, clear=True), \
+                    mock.patch.object(publisher.Path, 'cwd', return_value=checkout), \
+                    mock.patch.object(publisher, 'validate', return_value=manifest), \
+                    mock.patch.object(publisher, 'download') as download, \
+                    mock.patch.object(publisher, 'deploy_args') as deploy, \
+                    mock.patch.object(publisher.subprocess, 'run', side_effect=[None, failure]) as run:
+                with self.assertRaises(subprocess.CalledProcessError):
+                    publisher.main()
+                download.assert_not_called()
+                deploy.assert_not_called()
+                self.assertEqual(2, run.call_count)
+                self.assertIn('native-provenance-rest-redis.properties', run.call_args.args[0][3])
+
     def test_prebuilt_publisher_invokes_repo_local_source_gate(self):
         with tempfile.TemporaryDirectory() as directory:
             root, checkout, verifier, contract, runtime, manifest = self.prepare_native_gate(directory)

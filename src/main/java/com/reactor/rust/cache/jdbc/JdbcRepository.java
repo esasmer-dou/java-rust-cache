@@ -106,38 +106,90 @@ public abstract class JdbcRepository implements AutoCloseable {
     private <T, K> void forEachQueryGroup(String operation, String sql, String probe, SqlBinder binder,
             RowMapper<T> mapper, Function<T, K> key, int maxGroups, int maxRowsPerGroup,
             BiConsumer<K, List<T>> consumer) {
+        executeGroupQuery(operation, sql, probe, binder, maxGroups, maxRowsPerGroup,
+                (result, firstReady) -> consumeGroups(result, firstReady, mapper, key,
+                        maxGroups, maxRowsPerGroup, consumer));
+    }
+
+    /**
+     * Visits ordered groups without row DTOs or group lists. Each group must be consumed
+     * exactly once, synchronously inside its callback; neither group nor JDBC row may escape.
+     * The key reader must not advance the result set. A probe overflow never replays callbacks.
+     */
+    protected final <K> void forEachRawQueryGroup(String operation, GroupQuery query, SqlBinder binder,
+            RowMapper<K> key, int maxGroups, int maxRowsPerGroup, GroupVisitor<K> consumer) {
+        Objects.requireNonNull(query, "query");
+        Objects.requireNonNull(key, "key");
+        Objects.requireNonNull(consumer, "consumer");
+        executeGroupQuery(operation, query.sql, query.probe, binder, maxGroups, maxRowsPerGroup,
+                (result, firstReady) -> consumeRawGroups(result, firstReady, key,
+                        maxGroups, maxRowsPerGroup, consumer));
+    }
+
+    private void executeGroupQuery(String operation, String sql, String probe, SqlBinder binder,
+            int maxGroups, int maxRowsPerGroup, GroupResultConsumer consumer) {
         if (maxGroups < 1 || maxRowsPerGroup < 1) throw new IllegalArgumentException("Group bounds must be positive");
-        ensureInitialized();
-        try (Connection connection = dataSource.getConnection()) {
-            boolean autoCommit = connection.getAutoCommit();
-            if (probe != null && autoCommit) {
-                try (PreparedStatement statement = connection.prepareStatement(probe)) {
-                    binder.bind(statement);
-                    try (ResultSet result = statement.executeQuery()) {
-                        if (!result.next()) return;
-                        if (!result.getBoolean(result.getMetaData().getColumnCount())) {
-                            consumeGroups(result, true, mapper, key, maxGroups, maxRowsPerGroup, consumer);
-                            return;
-                        }
-                        // No callback has run. A larger result is reread as one
-                        // cursor snapshot, never combined with the bounded probe.
-                    }
-                }
-            }
-            connection.setAutoCommit(false);
-            try (PreparedStatement statement = connection.prepareStatement(sql)) {
-                statement.setFetchSize(Math.min(256, maxRowsPerGroup));
-                binder.bind(statement);
-                try (ResultSet result = statement.executeQuery()) {
-                    consumeGroups(result, false, mapper, key, maxGroups, maxRowsPerGroup, consumer);
-                }
-            } finally {
-                // This helper owns a read-only cursor transaction, including callback failure.
-                connection.rollback();
-                connection.setAutoCommit(autoCommit);
+        try {
+            checkGroupCancellation();
+            ensureInitialized();
+            try (Connection connection = dataSource.getConnection()) {
+                boolean autoCommit = connection.getAutoCommit();
+                if (probe != null && autoCommit && consumeGroupProbe(connection, probe, binder, consumer)) return;
+                consumeGroupCursor(connection, sql, binder, maxRowsPerGroup, autoCommit, consumer);
             }
         } catch (Exception e) {
             throw new IllegalStateException(operation + " failed", e);
+        }
+    }
+
+    private static boolean consumeGroupProbe(Connection connection, String probe, SqlBinder binder,
+            GroupResultConsumer consumer) throws Exception {
+        try (PreparedStatement statement = connection.prepareStatement(probe)) {
+            binder.bind(statement);
+            try (ResultSet result = statement.executeQuery()) {
+                checkGroupCancellation();
+                if (!result.next()) return true;
+                // Overflow is detected before any callback, so the cursor never replays user code.
+                if (result.getBoolean(result.getMetaData().getColumnCount())) return false;
+                consumer.accept(result, true);
+                checkGroupCancellation();
+                return true;
+            }
+        }
+    }
+
+    private static void consumeGroupCursor(Connection connection, String sql, SqlBinder binder,
+            int maxRowsPerGroup, boolean autoCommit, GroupResultConsumer consumer) throws Exception {
+        checkGroupCancellation();
+        connection.setAutoCommit(false);
+        try {
+            consumeGroupStatement(connection, sql, binder, maxRowsPerGroup, consumer);
+        } finally {
+            // This helper owns the cursor transaction, including callback and preparation failures.
+            try {
+                connection.rollback();
+            } finally {
+                connection.setAutoCommit(autoCommit);
+            }
+        }
+    }
+
+    private static void consumeGroupStatement(Connection connection, String sql, SqlBinder binder,
+            int maxRowsPerGroup, GroupResultConsumer consumer) throws Exception {
+        try (PreparedStatement statement = connection.prepareStatement(sql)) {
+            // Group consumption peeks at the next row to detect its boundary or EOF.
+            // Keep that lookahead in the page without exceeding the existing 256-row cap.
+            statement.setFetchSize(Math.min(255, maxRowsPerGroup) + 1);
+            binder.bind(statement);
+            consumeGroupResult(statement, consumer);
+        }
+    }
+
+    private static void consumeGroupResult(PreparedStatement statement,
+            GroupResultConsumer consumer) throws Exception {
+        try (ResultSet result = statement.executeQuery()) {
+            consumer.accept(result, false);
+            checkGroupCancellation();
         }
     }
 
@@ -149,6 +201,7 @@ public abstract class JdbcRepository implements AutoCloseable {
         int groups = 0;
         boolean ready = firstReady || result.next();
         while (ready) {
+            checkGroupCancellation();
             T value = mapper.map(result);
             K next = key.apply(value);
             if (!group.isEmpty() && !Objects.equals(current, next)) {
@@ -162,12 +215,117 @@ public abstract class JdbcRepository implements AutoCloseable {
             ready = result.next();
         }
         if (!group.isEmpty()) {
+            checkGroupCancellation();
             if (++groups > maxGroups) throw new IllegalStateException("Query group bound exceeded");
             consumer.accept(current, group);
         }
     }
 
-    /** Startup-only SQL plan. The binder must be repeatable; an overflow starts the cursor read. */
+    private static <K> void consumeRawGroups(ResultSet result, boolean firstReady, RowMapper<K> key,
+            int maxGroups, int maxRowsPerGroup, GroupVisitor<K> consumer) throws Exception {
+        checkGroupCancellation();
+        boolean ready = firstReady || result.next();
+        K current = ready ? key.map(result) : null;
+        int groups = 0;
+        while (ready) {
+            checkGroupCancellation();
+            if (++groups > maxGroups) throw new IllegalStateException("Query group bound exceeded");
+            ScopedGroup<K> group = new ScopedGroup<>(result, key, current, maxRowsPerGroup);
+            try {
+                consumer.accept(group);
+                if (!group.complete) throw new IllegalStateException("Query group was not fully consumed");
+                checkGroupCancellation();
+                ready = group.nextReady;
+                current = group.nextKey;
+            } finally {
+                group.active = false;
+                group.result = null;
+                group.keyReader = null;
+                group.nextKey = null;
+            }
+        }
+    }
+
+    private static void checkGroupCancellation() throws InterruptedException {
+        if (Thread.currentThread().isInterrupted()) throw new InterruptedException("Grouped query cancelled");
+    }
+
+    @FunctionalInterface
+    private interface GroupResultConsumer {
+        void accept(ResultSet result, boolean firstReady) throws Exception;
+    }
+
+    @FunctionalInterface
+    public interface GroupVisitor<K> {
+        void accept(ScopedGroup<K> group) throws Exception;
+    }
+
+    @FunctionalInterface
+    public interface RowVisitor {
+        /** The current row is borrowed only for this call; do not retain or advance it. */
+        void accept(ResultSet row) throws Exception;
+    }
+
+    /** Single-pass, callback-scoped access to one group; not an asynchronous cursor. */
+    public static final class ScopedGroup<K> {
+        private ResultSet result;
+        private RowMapper<K> keyReader;
+        private final K key;
+        private final int maxRows;
+        private final Thread owner = Thread.currentThread();
+        private boolean active = true;
+        private boolean started;
+        private boolean complete;
+        private boolean nextReady;
+        private K nextKey;
+
+        private ScopedGroup(ResultSet result, RowMapper<K> keyReader, K key, int maxRows) {
+            this.result = result;
+            this.keyReader = keyReader;
+            this.key = key;
+            this.maxRows = maxRows;
+        }
+
+        public K key() {
+            ensureActive();
+            return key;
+        }
+
+        public int forEachRow(RowVisitor visitor) throws Exception {
+            ensureActive();
+            Objects.requireNonNull(visitor, "visitor");
+            if (started) throw new IllegalStateException("Query group is single-pass");
+            started = true;
+            int rows = 0;
+            do {
+                checkGroupCancellation();
+                if (rows == maxRows) throw new IllegalStateException("Query row bound exceeded");
+                visitor.accept(result);
+                rows++;
+            } while (advanceRow());
+            return rows;
+        }
+
+        // Keep cursor/key traversal separate from the caller's serialization callback.
+        private boolean advanceRow() throws Exception {
+            checkGroupCancellation();
+            if (result.next()) {
+                K next = keyReader.map(result);
+                if (Objects.equals(key, next)) return true;
+                nextKey = next;
+                nextReady = true;
+            }
+            complete = true;
+            return false;
+        }
+
+        private void ensureActive() {
+            if (Thread.currentThread() != owner || !active)
+                throw new IllegalStateException("Query group is outside its synchronous callback");
+        }
+    }
+
+    /** Startup-only SQL plan. Bounded probes may repeat the binder, but never a consumer. */
     protected static final class GroupQuery {
         private final String sql;
         private final String probe;
@@ -177,18 +335,27 @@ public abstract class JdbcRepository implements AutoCloseable {
             this.probe = probe;
         }
 
+        /** Known bulk reads skip the speculative small-result query; row/group limits still apply. */
+        public static GroupQuery cursor(String sql) {
+            return new GroupQuery(normalize(sql), null);
+        }
+
         public static GroupQuery bounded(String sql, int probeRows, String orderBy) {
-            if (sql == null || sql.isBlank()) throw new IllegalArgumentException("Group SQL must not be blank");
+            String original = normalize(sql);
             if (probeRows < 1 || probeRows > 256) throw new IllegalArgumentException("Probe rows must be 1..256");
             if (orderBy == null || !orderBy.matches("[A-Za-z_][A-Za-z0-9_]*(\\s*,\\s*[A-Za-z_][A-Za-z0-9_]*)*"))
                 throw new IllegalArgumentException("Group order must be a literal list of column names");
-            String original = sql.strip();
-            if (original.endsWith(";")) original = original.substring(0, original.length() - 1);
             String probe = "with reactor_group_probe as (select * from (" + original
                     + ") reactor_group_source limit " + (probeRows + 1) + ") "
                     + "select reactor_group_probe.*, (select count(*) > " + probeRows
                     + " from reactor_group_probe) as reactor_group_overflow from reactor_group_probe order by " + orderBy;
             return new GroupQuery(original, probe);
+        }
+
+        private static String normalize(String sql) {
+            if (sql == null || sql.isBlank()) throw new IllegalArgumentException("Group SQL must not be blank");
+            String original = sql.strip();
+            return original.endsWith(";") ? original.substring(0, original.length() - 1) : original;
         }
     }
 

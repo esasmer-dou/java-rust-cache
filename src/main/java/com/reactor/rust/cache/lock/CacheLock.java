@@ -2,6 +2,7 @@ package com.reactor.rust.cache.lock;
 
 import com.reactor.rust.cache.core.RustCache;
 import com.reactor.rust.cache.core.RedisCacheException;
+import com.reactor.rust.cache.internal.nativebridge.NativeRedisBridge;
 
 import java.util.Objects;
 import java.util.function.Consumer;
@@ -16,8 +17,9 @@ public final class CacheLock implements AutoCloseable {
     private volatile boolean lost;
     private long snapshotFence;
     private boolean snapshotCommitted;
-    private long renewalTtlMillis;
+    private volatile long renewalTtlMillis;
     private long nextRenewalNanos;
+    private volatile long nativeRenewalHandle;
 
     CacheLock(RustCache cache, String key, String ownerToken, Consumer<CacheLock> closeListener) {
         this.cache = Objects.requireNonNull(cache, "cache");
@@ -27,6 +29,9 @@ public final class CacheLock implements AutoCloseable {
     }
 
     public synchronized boolean renew(long ttlMillis) {
+        if (nativeRenewalHandle != 0) {
+            throw new IllegalStateException("Manual renewal cannot overlap native renewal");
+        }
         if (closed) {
             return false;
         }
@@ -44,10 +49,19 @@ public final class CacheLock implements AutoCloseable {
     }
 
     public boolean isValid() {
+        if (nativeRenewalHandle != 0) refreshNativeValidity();
         return !closed && !lost;
     }
 
+    private synchronized void refreshNativeValidity() {
+        if (!closed && !lost && nativeRenewalHandle != 0
+                && !NativeRedisBridge.leaseRenewalValid(nativeRenewalHandle)) {
+            lost = true;
+        }
+    }
+
     public void ensureValid() {
+        if (nativeRenewalHandle != 0) refreshNativeValidity();
         if (lost) {
             throw new RedisCacheException("Redis lock lease was lost before the protected task completed: " + key);
         }
@@ -60,9 +74,41 @@ public final class CacheLock implements AutoCloseable {
         lost = true;
     }
 
+    void startNativeRenewal(long ttlMillis) {
+        NativeRedisBridge.requireExternalLeaseControlThread();
+        synchronized (this) {
+            ensureValid();
+            if (snapshotFence <= 0 || nativeRenewalHandle != 0) {
+                throw new IllegalStateException("Native renewal requires one fenced snapshot lease");
+            }
+            nativeRenewalHandle = cache.startNativeSnapshotRenewal(key, ownerToken, ttlMillis);
+            if (nativeRenewalHandle <= 0) {
+                throw new RedisCacheException("Native renewal returned an invalid lease handle");
+            }
+        }
+    }
+
+    private void requireExternalNativeControlThread() {
+        if (nativeRenewalHandle != 0) NativeRedisBridge.requireExternalLeaseControlThread();
+    }
+
+    private void stopNativeRenewal() {
+        if (nativeRenewalHandle != 0) {
+            // Do not forget the handle or release/commit while a drain is unacknowledged.
+            boolean valid = NativeRedisBridge.stopLeaseRenewal(nativeRenewalHandle);
+            nativeRenewalHandle = 0;
+            if (!valid) lost = true;
+        }
+    }
+
     synchronized void scheduleRenewal(long ttlMillis) {
         renewalTtlMillis = ttlMillis;
         nextRenewalNanos = System.nanoTime() + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(ttlMillis / 3);
+    }
+
+    long sharedRenewalIntervalMillis() {
+        long ttl = renewalTtlMillis;
+        return !closed && !lost && ttl >= 300 ? ttl / 3 : Long.MAX_VALUE;
     }
 
     synchronized boolean renewIfDue(long nowNanos) {
@@ -86,13 +132,35 @@ public final class CacheLock implements AutoCloseable {
     boolean snapshotCommitted() { return snapshotCommitted; }
 
     /** Serializes commit with renewal/close; a successful commit releases the remote lease atomically. */
-    public synchronized int commitSnapshot(String current, long fence, String version, long ttl,
+    public int commitSnapshot(String current, long fence, String version, long ttl,
                                             String[] keys, byte[][] values) {
-        ensureValid();
-        if (snapshotFence <= 0 || snapshotFence != fence) {
-            throw new IllegalStateException("Snapshot lease does not own this fencing token");
+        requireExternalNativeControlThread();
+        synchronized (this) {
+            ensureValid();
+            if (snapshotFence <= 0 || snapshotFence != fence) {
+                throw new IllegalStateException("Snapshot lease does not own this fencing token");
+            }
+            stopNativeRenewal();
+            ensureValid();
+            int written = cache.commitSnapshot(key, ownerToken, current, fence, version, ttl, keys, values);
+            return completeSnapshotCommit(written);
         }
-        int written = cache.commitSnapshot(key, ownerToken, current, fence, version, ttl, keys, values);
+    }
+
+    public int commitOwnedSnapshot(long batch, long fence) {
+        requireExternalNativeControlThread();
+        synchronized (this) {
+            ensureValid();
+            if (snapshotFence <= 0 || snapshotFence != fence) {
+                throw new IllegalStateException("Snapshot lease does not own this fencing token");
+            }
+            stopNativeRenewal();
+            ensureValid();
+            return completeSnapshotCommit(cache.commitOwnedSnapshot(batch, key, ownerToken, fence));
+        }
+    }
+
+    private int completeSnapshotCommit(int written) {
         if (written <= 0) {
             markLost();
             throw new RedisCacheException("Snapshot commit rejected: expired lease or newer fenced writer");
@@ -104,13 +172,17 @@ public final class CacheLock implements AutoCloseable {
     }
 
     @Override
-    public synchronized void close() {
-        if (!closed) {
-            closed = true;
-            try {
-                cache.releaseLock(key, ownerToken);
-            } finally {
-                closeListener.accept(this);
+    public void close() {
+        requireExternalNativeControlThread();
+        synchronized (this) {
+            if (!closed) {
+                stopNativeRenewal();
+                closed = true;
+                try {
+                    cache.releaseLock(key, ownerToken);
+                } finally {
+                    closeListener.accept(this);
+                }
             }
         }
     }

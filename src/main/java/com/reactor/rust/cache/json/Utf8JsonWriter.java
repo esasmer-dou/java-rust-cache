@@ -1,9 +1,11 @@
 package com.reactor.rust.cache.json;
 
 import java.util.List;
+import java.util.Objects;
 
 /** Opt-in byte writer; the original StringBuilder JsonWriter remains source compatible. */
 public abstract class Utf8JsonWriter {
+    private static final int MAX_PREPARED_BYTES = 16_384;
     private final int maxBytes;
     protected Utf8JsonWriter() { this(1_048_576); }
     protected Utf8JsonWriter(int maxBytes) {
@@ -15,8 +17,49 @@ public abstract class Utf8JsonWriter {
 
     /** Prepare a fixed field name once, not on every row. Dynamic values remain escaped. */
     protected final JsonField key(String name) {
-        var prefix = new Utf8JsonBuffer(32, 16_384);
+        var prefix = new Utf8JsonBuffer(32, MAX_PREPARED_BYTES);
         return new JsonField(quote(prefix, name).append(':').toByteArray());
+    }
+
+    /** Prepares trusted raw JSON syntax once, up to 16 KiB encoded. Not for dynamic field values. */
+    protected static final JsonLiteral literal(String text) {
+        Objects.requireNonNull(text, "text");
+        int length = text.length();
+        if (length > MAX_PREPARED_BYTES)
+            throw new IllegalStateException("JSON literal exceeds " + MAX_PREPARED_BYTES + " bytes");
+        char leadingLow = length > 0 && Character.isLowSurrogate(text.charAt(0)) ? text.charAt(0) : 0;
+        char trailingHigh = length > 0 && Character.isHighSurrogate(text.charAt(length - 1)) ? text.charAt(length - 1) : 0;
+        int start = leadingLow == 0 ? 0 : 1;
+        int end = trailingHigh == 0 ? length : length - 1;
+        // Each unpaired edge costs one replacement byte when the literal stands alone.
+        var encoded = new Utf8JsonBuffer(32, MAX_PREPARED_BYTES - start - (length - end));
+        return new JsonLiteral(encoded.appendRange(text, start, end).toByteArray(), leadingLow, trailingHigh);
+    }
+
+    protected static final class JsonLiteral {
+        private final byte[] bytes;
+        private final char leadingLow;
+        private final char trailingHigh;
+
+        private JsonLiteral(byte[] bytes, char leadingLow, char trailingHigh) {
+            this.bytes = bytes;
+            this.leadingLow = leadingLow;
+            this.trailingHigh = trailingHigh;
+        }
+
+        /** Appends without quoting, preserving surrogate pairs split across adjacent writes. */
+        public Utf8JsonBuffer appendTo(Utf8JsonBuffer out) {
+            Objects.requireNonNull(out, "out");
+            if (leadingLow != 0 || trailingHigh != 0) return appendWithSurrogateEdges(out);
+            return bytes.length == 0 ? out : out.writeFieldPrefix(bytes);
+        }
+
+        private Utf8JsonBuffer appendWithSurrogateEdges(Utf8JsonBuffer out) {
+            if (leadingLow != 0) out.append(leadingLow);
+            if (bytes.length != 0) out.writeFieldPrefix(bytes);
+            if (trailingHigh != 0) out.append(trailingHigh);
+            return out;
+        }
     }
 
     protected final class JsonField {
@@ -37,33 +80,6 @@ public abstract class Utf8JsonWriter {
         return out.append(']');
     }
     protected final Utf8JsonBuffer quote(Utf8JsonBuffer out, String value) {
-        out.append('"');
-        if (value != null) {
-            for (int i = 0; i < value.length(); i++) {
-                char c = value.charAt(i);
-                if (c >= 32 && c != '"' && c != '\\') {
-                    int start = i++;
-                    while (i < value.length()) {
-                        c = value.charAt(i);
-                        if (c < 32 || c == '"' || c == '\\') break;
-                        i++;
-                    }
-                    out.appendRange(value, start, i--);
-                    continue;
-                }
-                switch (c) {
-                    case '"' -> out.append("\\\"");
-                    case '\\' -> out.append("\\\\");
-                    case '\b' -> out.append("\\b");
-                    case '\f' -> out.append("\\f");
-                    case '\n' -> out.append("\\n");
-                    case '\r' -> out.append("\\r");
-                    case '\t' -> out.append("\\t");
-                    default -> out.append("\\u00").append(Character.forDigit(c >>> 4, 16))
-                            .append(Character.forDigit(c & 15, 16));
-                }
-            }
-        }
-        return out.append('"');
+        return out.appendQuoted(value);
     }
 }

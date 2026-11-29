@@ -15,6 +15,38 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 class ProjectionRefreshSchedulerTest {
 
     @Test
+    void closeDrainsACallbackThatDoesNotStopOnInterrupt() throws Exception {
+        var entered = new java.util.concurrent.CountDownLatch(1);
+        var interrupted = new java.util.concurrent.CountDownLatch(1);
+        var release = new java.util.concurrent.CountDownLatch(1);
+        var scheduler = ProjectionRefreshScheduler.builder()
+                .settings(List.of(settings("detail", 0, 1_000)))
+                .shutdownTimeoutMillis(5_000)
+                .observer(ProjectionRefreshObserver.noop())
+                .refresher((name, lock, ttl) -> {
+                    entered.countDown();
+                    while (release.getCount() != 0) {
+                        try { release.await(); }
+                        catch (InterruptedException ignored) { interrupted.countDown(); }
+                    }
+                    return ProjectionRefreshResult.published(name, "v", 1);
+                }).build();
+        try {
+            scheduler.start();
+            assertTrue(entered.await(5, TimeUnit.SECONDS));
+            var closing = java.util.concurrent.CompletableFuture.runAsync(scheduler::close);
+            assertTrue(interrupted.await(5, TimeUnit.SECONDS));
+            assertFalse(closing.isDone(), "Interrupt alone must not report a drained scheduler");
+            release.countDown();
+            closing.get(5, TimeUnit.SECONDS);
+            scheduler.close();
+        } finally {
+            release.countDown();
+            scheduler.close();
+        }
+    }
+
+    @Test
     void anchoredDeadlinePreservesPhaseAndSkipsMissedSlots() {
         assertEquals(1_500, ProjectionRefreshScheduler.nextPhase(1_000, 1_040, 500));
         assertEquals(3_000, ProjectionRefreshScheduler.nextPhase(1_000, 2_850, 500));

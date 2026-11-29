@@ -77,6 +77,18 @@ final class NativeCacheProvenance {
     private static String expectedHash(Properties manifest, String platform, int expectedRedisAbi) {
         requireEquals(manifest, "schema", "2");
         requireEquals(manifest, "redis.abi", Integer.toString(expectedRedisAbi));
+        String variant = manifest.getProperty("artifact.variant", "full").trim();
+        if (variant.equals("rest-redis")) {
+            requireEquals(manifest, "rest.abi", "29");
+            requireEquals(manifest, "dubbo.abi", "0");
+            requireEquals(manifest, "glowroot.abi", "0");
+            requireEquals(manifest, "features", "redis");
+        } else if (!variant.equals("full")) {
+            throw new RedisCacheException("Unsupported native artifact variant: " + variant);
+        } else if ("0".equals(manifest.getProperty("dubbo.abi", "").trim())
+                || "0".equals(manifest.getProperty("glowroot.abi", "").trim())) {
+            throw new RedisCacheException("Omitted native subsystem ABIs require artifact.variant=rest-redis");
+        }
         return required(manifest, platform + ".sha256");
     }
 

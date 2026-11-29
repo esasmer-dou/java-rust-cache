@@ -177,12 +177,88 @@ class ProjectionReaderProcessorTest {
         assertTrue(configuration.contains("com.reactor.rust.config.PropertiesLoader.getAll()"));
     }
 
+    @Test
+    void deferredHttpBindingsAreGeneratedForRemoteAndL1WithoutFutures() throws Exception {
+        for (boolean l1 : new boolean[]{false, true}) {
+            Path root = Files.createDirectories(tempDir.resolve("deferred-" + l1));
+            Path source = root.resolve("CustomerCache.java");
+            Files.writeString(source, """
+                    package generated.fixture;
+                    import com.reactor.rust.cache.api.DeferredCacheRead;
+                    import com.reactor.rust.cache.projection.*;
+                    @GenerateProjectionReader(rootPrefix="sample.customer", generatedName="Reader", allowL1=%s)
+                    interface CustomerCache {
+                        @ProjectionIdRead(projection="detail") DeferredCacheRead customer(long id);
+                        @ProjectionMetaRead(projection="meta") DeferredCacheRead meta();
+                        @ProjectionIndexRead(projection="segment", index="segment", defaultValue="standard")
+                        DeferredCacheRead segment(String value);
+                    }
+                    """.formatted(l1), StandardCharsets.UTF_8);
+            Path generated = Files.createDirectories(root.resolve("generated"));
+            Path classes = Files.createDirectories(root.resolve("classes"));
+            var compiler = ToolProvider.getSystemJavaCompiler();
+            try (var files = compiler.getStandardFileManager(null, null, StandardCharsets.UTF_8)) {
+                var task = compiler.getTask(null, files, null,
+                        List.of("--release", "21", "-proc:full", "-classpath", System.getProperty("java.class.path"),
+                                "-d", classes.toString(), "-s", generated.toString()), null,
+                        files.getJavaFileObjects(source.toFile()));
+                task.setProcessors(List.of(new ProjectionReaderProcessor()));
+                assertTrue(task.call());
+            }
+            String reader = Files.readString(generated.resolve("generated/fixture/Reader.java"));
+            assertTrue(reader.contains(".prepareById(id)"));
+            assertTrue(reader.contains(".prepareMeta()"));
+            assertTrue(reader.contains(".prepare(normalizedKey)"));
+            assertFalse(reader.contains("CompletableFuture"));
+            assertFalse(reader.contains(".bytes()"));
+        }
+    }
+
     private static void assertOwnedMethod(String source, String type, String signature, String body) {
         String header = "    @Override\n    public com.reactor.rust.cache.api." + type + " " + signature + " {\n";
         int start = source.indexOf(header);
         assertTrue(start >= 0, () -> "Missing generated method: " + signature);
         int end = source.indexOf("    }\n", start) + "    }\n".length();
         assertEquals(header + body + "    }\n", source.substring(start, end), signature);
+    }
+
+    @Test
+    void generatesAsyncBindingsWithoutBlockingFallbackOrExecutor() throws Exception {
+        for (boolean allowL1 : new boolean[]{false, true}) {
+            Path root = Files.createDirectories(tempDir.resolve("async-" + allowL1));
+            Path source = root.resolve("AsyncCache.java");
+            Files.writeString(source, """
+                    package generated.fixture;
+                    import com.reactor.rust.cache.api.CacheReadResult;
+                    import com.reactor.rust.cache.projection.*;
+                    import java.util.concurrent.CompletionStage;
+                    @GenerateProjectionReader(rootPrefix="cache.customer", generatedName="AsyncReader", allowL1=%s)
+                    interface AsyncCache {
+                        @ProjectionIdRead(projection="detail") CompletionStage<CacheReadResult> byId(long id);
+                        @ProjectionIndexRead(projection="segment", index="segment", defaultValue="standard")
+                        CompletionStage<CacheReadResult> bySegment(String value);
+                        @ProjectionMetaRead(projection="meta") CompletionStage<CacheReadResult> meta();
+                    }
+                    """.formatted(allowL1), StandardCharsets.UTF_8);
+            Path generated = Files.createDirectories(root.resolve("generated"));
+            Path classes = Files.createDirectories(root.resolve("classes"));
+            var compiler = ToolProvider.getSystemJavaCompiler();
+            try (var files = compiler.getStandardFileManager(null, null, StandardCharsets.UTF_8)) {
+                var task = compiler.getTask(null, files, null,
+                        List.of("--release", "21", "-proc:full", "-classpath", System.getProperty("java.class.path"),
+                                "-d", classes.toString(), "-s", generated.toString()), null,
+                        files.getJavaFileObjects(source.toFile()));
+                task.setProcessors(List.of(new ProjectionReaderProcessor()));
+                assertTrue(task.call());
+            }
+            String output = Files.readString(generated.resolve("generated/fixture/AsyncReader.java"));
+            assertTrue(output.contains(".getByIdAsync(id)"));
+            assertTrue(output.contains(".getAsync(normalizedKey)"));
+            assertTrue(output.contains(".getMetaAsync()"));
+            assertFalse(output.contains(".join()"));
+            assertFalse(output.contains("supplyAsync"));
+            assertFalse(output.contains("Executor"));
+        }
     }
 
     @Test

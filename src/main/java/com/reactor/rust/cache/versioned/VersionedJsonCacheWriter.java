@@ -38,6 +38,11 @@ public final class VersionedJsonCacheWriter {
         return scoped;
     }
 
+    /**
+     * Direct encoding is explicitly selected per row via {@link VersionedJsonSnapshot#putByIdDirect};
+     * it requires snapshot batching enabled and a native library advertising direct append support.
+     * Existing byte-array callbacks and feature defaults are unchanged.
+     */
     public SnapshotResult refreshSnapshotWithLock(
             String lockName,
             long lockTtlMillis,
@@ -66,31 +71,42 @@ public final class VersionedJsonCacheWriter {
         if (dataTtlMillis <= 0) {
             throw new IllegalArgumentException("dataTtlMillis must be positive");
         }
+        requireRefreshActive();
         long fencingToken = lock != null && lock.snapshotFence() > 0
                 ? lock.snapshotFence() : cache.increment(VersionedJsonKeys.fenceKey(namespace));
         if (fencingToken <= 0) {
             throw new IllegalStateException("Redis returned an invalid snapshot fencing token");
         }
         String version = newVersion(fencingToken);
-        VersionedJsonSnapshot snapshot = new VersionedJsonSnapshot(
+        try (VersionedJsonSnapshot snapshot = new VersionedJsonSnapshot(
                 cache,
                 namespace,
                 version,
                 fencingToken,
                 dataTtlMillis,
-                batchSize
-        );
-        callback.write(snapshot);
-        if (lock != null && lock.snapshotFence() == 0 && lockTtlMillis > 0) {
-            lock.ensureValid();
-            if (!lock.renew(lockTtlMillis)) {
-                throw new IllegalStateException("Redis lock lease could not be renewed before publishing snapshot");
+                batchSize,
+                lock != null && lock.snapshotFence() > 0
+        )) {
+            callback.write(snapshot);
+            requireRefreshActive();
+            if (lock != null && lock.snapshotFence() == 0 && lockTtlMillis > 0) {
+                lock.ensureValid();
+                if (!lock.renew(lockTtlMillis)) {
+                    throw new IllegalStateException("Redis lock lease could not be renewed before publishing snapshot");
+                }
+                lock.ensureValid();
             }
-            lock.ensureValid();
+            if (lock != null) lock.ensureValid();
+            requireRefreshActive();
+            int written = snapshot.publish(lock);
+            return SnapshotResult.publishedResult(version, written);
         }
-        if (lock != null) lock.ensureValid();
-        int written = snapshot.publish(lock);
-        return SnapshotResult.publishedResult(version, written);
+    }
+
+    private static void requireRefreshActive() throws InterruptedException {
+        if (Thread.currentThread().isInterrupted()) {
+            throw new InterruptedException("Snapshot refresh interrupted before publication");
+        }
     }
 
     private static String newVersion(long fencingToken) {
