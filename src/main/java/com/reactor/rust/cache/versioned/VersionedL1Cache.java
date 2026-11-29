@@ -33,15 +33,30 @@ public final class VersionedL1Cache implements AutoCloseable {
         private static long metadataBytes(int entries) { return 8192L + 96L * entries; }
     }
 
+    /** Cache-line padded AtomicLong to eliminate false sharing without Striped64/LongAdder JIT IR bloat. */
+    private static final class PaddedAtomicLong extends AtomicLong {
+        @SuppressWarnings("unused")
+        private long p1, p2, p3, p4, p5, p6, p7;
+
+        PaddedAtomicLong() { super(); }
+        PaddedAtomicLong(long initialValue) { super(initialValue); }
+    }
+
     private final Options options;
+    private final int setMask;
+    private final int slotStride;
+    private final int keyBytes;
+    private final int maxEntryBytes;
+    private final int maxKeyChars;
+    private final long maxAgeMillis;
     private final AtomicLongArray states;
     private final long[] epochs, keys, inserted;
     private final int[] lengths, keyLengths;
     private final boolean[] stale;
-    private final AtomicLong epoch;
-    private final AtomicLong replacement = new AtomicLong();
-    private final AtomicLong hits = new AtomicLong();
-    private final AtomicLong misses = new AtomicLong();
+    private final PaddedAtomicLong epoch;
+    private final PaddedAtomicLong replacement = new PaddedAtomicLong();
+    private final PaddedAtomicLong hits = new PaddedAtomicLong();
+    private final PaddedAtomicLong misses = new PaddedAtomicLong();
     private volatile ByteBuffer slab;
 
     public VersionedL1Cache(Options options) { this(options, 1); }
@@ -50,11 +65,17 @@ public final class VersionedL1Cache implements AutoCloseable {
         this.options = Objects.requireNonNull(options, "options");
         if (initialEpoch < 1) throw new IllegalArgumentException("Invalid epoch");
         int count = options.maxEntries();
+        this.maxEntryBytes = options.maxEntryBytes();
+        this.maxKeyChars = options.maxKeyChars();
+        this.maxAgeMillis = options.maxAgeMillis();
+        this.setMask = (count >>> 1) - 1;
+        this.keyBytes = maxKeyChars << 1;
+        this.slotStride = maxEntryBytes + keyBytes;
         states = new AtomicLongArray(count);
         epochs = new long[count]; keys = new long[count]; inserted = new long[count];
         lengths = new int[count]; keyLengths = new int[count];
         stale = new boolean[count];
-        epoch = new AtomicLong(initialEpoch);
+        epoch = new PaddedAtomicLong(initialEpoch);
         slab = ByteBuffer.allocateDirect(Math.toIntExact(options.slabBytes()));
     }
 
@@ -140,17 +161,22 @@ public final class VersionedL1Cache implements AutoCloseable {
     private int pinSlot(ByteBuffer memory, long key, String text, String tail, long expectedEpoch, long now) {
         if (memory == null) throw new IllegalStateException("L1 is closed");
         if (expectedEpoch == EXHAUSTED || expectedEpoch != epoch.get()) { misses.incrementAndGet(); return -1; }
+        int keyLen = keyLength(text, tail);
         int first = set(key);
         for (int slot = first; slot < first + 2; slot++) {
             long state = states.get(slot);
-            if (state < 0 || state == Integer.MAX_VALUE || !states.compareAndSet(slot, state, state + 1)) continue;
+            if (state < 0 || state == Integer.MAX_VALUE) continue;
+            // Speculative lock-free pre-check after acquire read of states[slot]:
+            // avoids wasted CAS + decrement on empty slots, 2nd-way hits, and misses.
+            if (epochs[slot] != expectedEpoch || keys[slot] != key || keyLengths[slot] != keyLen) continue;
+            if (!tryPin(slot, state)) continue;
             boolean keep = false;
             try {
                 if (slab == null) throw new IllegalStateException("L1 is closed");
+                long ins = inserted[slot];
                 if (epoch.get() != expectedEpoch || epochs[slot] != expectedEpoch || keys[slot] != key
-                        || !sameKey(memory, slot, text, tail) || now < inserted[slot]
-                        || options.maxAgeMillis() != 0 && (now - inserted[slot] < 0
-                        || now - inserted[slot] >= options.maxAgeMillis())) continue;
+                        || !sameKey(memory, slot, text, tail, keyLen) || now < ins
+                        || (maxAgeMillis != 0 && (now - ins < 0 || now - ins >= maxAgeMillis))) continue;
                 keep = true;
                 hits.incrementAndGet();
                 return slot;
@@ -158,6 +184,14 @@ public final class VersionedL1Cache implements AutoCloseable {
         }
         misses.incrementAndGet();
         return -1;
+    }
+
+    private boolean tryPin(int slot, long state) {
+        for (;;) {
+            if (states.compareAndSet(slot, state, state + 1)) return true;
+            state = states.get(slot);
+            if (state < 0 || state == Integer.MAX_VALUE) return false;
+        }
     }
 
     boolean storeAndBorrow(long key, String text, long expectedEpoch, long now, byte[] value,
@@ -190,10 +224,10 @@ public final class VersionedL1Cache implements AutoCloseable {
                       String version, CacheReadResult.Status status, Lease target, ByteBuffer memory,
                       boolean keepPin) {
         if (memory == null) throw new IllegalStateException("L1 is closed");
-        if (expectedEpoch == EXHAUSTED || expectedEpoch != epoch.get() || value.length > options.maxEntryBytes()) return -1;
+        if (expectedEpoch == EXHAUSTED || expectedEpoch != epoch.get() || value.length > maxEntryBytes) return -1;
         if (text != null) {
             checkKey(text);
-            if (tail != null && (long) text.length() + 1 + tail.length() > options.maxKeyChars()) {
+            if (tail != null && (long) text.length() + 1 + tail.length() > maxKeyChars) {
                 throw new IllegalArgumentException("L1 key exceeds bound");
             }
         }
@@ -202,16 +236,11 @@ public final class VersionedL1Cache implements AutoCloseable {
         int preferred = (int) (replacement.getAndIncrement() & 1);
         for (int attempt = 0; attempt < 2; attempt++) {
             int slot = first + ((preferred + attempt) & 1);
-            if (!states.compareAndSet(slot, 0, WRITING)) continue;
+            if (states.get(slot) != 0 || !states.compareAndSet(slot, 0, WRITING)) continue;
             boolean keep = false;
             try {
                 epochs[slot] = 0;
-                int offset = slotOffset(slot);
-                for (int i = 0; i < keyLength; i++) {
-                    char ch = keyChar(text, tail, i);
-                    memory.put(offset + 2 * i, (byte) (ch >>> 8));
-                    memory.put(offset + 2 * i + 1, (byte) ch);
-                }
+                writeKey(memory, slotOffset(slot), text, tail);
                 memory.put(payloadOffset(slot), value, 0, value.length);
                 keys[slot] = key; keyLengths[slot] = keyLength;
                 lengths[slot] = value.length; inserted[slot] = now;
@@ -226,14 +255,39 @@ public final class VersionedL1Cache implements AutoCloseable {
         return -1;
     }
 
-    private boolean sameKey(ByteBuffer memory, int slot, String text, String tail) {
+    private static void writeKey(ByteBuffer memory, int offset, String text, String tail) {
+        if (text == null) return;
+        int textLen = text.length();
+        for (int i = 0; i < textLen; i++) {
+            memory.putChar(offset + (i << 1), text.charAt(i));
+        }
+        if (tail != null) {
+            int tailBase = offset + (textLen << 1);
+            memory.putChar(tailBase, ':');
+            tailBase += 2;
+            int tailLen = tail.length();
+            for (int i = 0; i < tailLen; i++) {
+                memory.putChar(tailBase + (i << 1), tail.charAt(i));
+            }
+        }
+    }
+
+    private boolean sameKey(ByteBuffer memory, int slot, String text, String tail, int expectedLength) {
         if (text == null) return keyLengths[slot] == -1;
-        int length = keyLength(text, tail);
-        if (keyLengths[slot] != length) return false;
+        if (keyLengths[slot] != expectedLength) return false;
         int offset = slotOffset(slot);
-        for (int i = 0; i < length; i++) {
-            int ch = ((memory.get(offset + i * 2) & 255) << 8) | (memory.get(offset + i * 2 + 1) & 255);
-            if (ch != keyChar(text, tail, i)) return false;
+        int textLen = text.length();
+        for (int i = 0; i < textLen; i++) {
+            if (memory.getChar(offset + (i << 1)) != text.charAt(i)) return false;
+        }
+        if (tail != null) {
+            int tailBase = offset + (textLen << 1);
+            if (memory.getChar(tailBase) != ':') return false;
+            tailBase += 2;
+            int tailLen = tail.length();
+            for (int i = 0; i < tailLen; i++) {
+                if (memory.getChar(tailBase + (i << 1)) != tail.charAt(i)) return false;
+            }
         }
         return true;
     }
@@ -242,20 +296,14 @@ public final class VersionedL1Cache implements AutoCloseable {
         return text == null ? -1 : text.length() + (tail == null ? 0 : 1 + tail.length());
     }
 
-    // Compare/store the same UTF-16 identity without materializing name + ':' + value on a hit.
-    private static char keyChar(String text, String tail, int index) {
-        if (tail == null || index < text.length()) return text.charAt(index);
-        return index == text.length() ? ':' : tail.charAt(index - text.length() - 1);
-    }
-
     private void checkKey(String key) {
-        if (key == null || key.isEmpty() || key.length() > options.maxKeyChars()) throw new IllegalArgumentException("L1 key exceeds bound");
+        if (key == null || key.isEmpty() || key.length() > maxKeyChars) throw new IllegalArgumentException("L1 key exceeds bound");
     }
     private int set(long key) {
-        return ((int) (key ^ (key >>> 32)) & (options.maxEntries() / 2 - 1)) * 2;
+        return (((int) (key ^ (key >>> 32))) & setMask) << 1;
     }
-    private int slotOffset(int slot) { return slot * (options.maxEntryBytes() + 2 * options.maxKeyChars()); }
-    private int payloadOffset(int slot) { return slotOffset(slot) + 2 * options.maxKeyChars(); }
+    private int slotOffset(int slot) { return slot * slotStride; }
+    private int payloadOffset(int slot) { return slot * slotStride + keyBytes; }
 
     /** Drops cache ownership only. Active leases keep memory alive; the JVM eventually frees the direct buffer. */
     @Override public void close() { slab = null; invalidate(); }

@@ -493,6 +493,24 @@ class L1VersionedJsonCacheReaderTest {
     }
 
     @Test
+    void warmL1HitReadsClockOncePerCall() {
+        FakeSource source = new FakeSource();
+        var clock = new MutableClock(1000);
+        try (var reader = reader(source, clock, 10_000, new CacheFreshness(60_000, false), 64, 0);
+             var lease = reader.newLease()) {
+            reader.getById(1, lease); lease.close();
+            reader.getIndex("kind", "vip", lease); lease.close();
+            int before = clock.calls.get();
+            reader.getById(1, lease); lease.close();
+            reader.getIndex("kind", "vip", lease); lease.close();
+            try (var snap = reader.snapshotById(1)) {
+                assertEquals(CacheReadResult.Status.HIT, snap.status());
+            }
+            assertEquals(3, clock.calls.get() - before);
+        }
+    }
+
+    @Test
     void ownedCopyHitAllocationGateDoesNotAllocateATemporaryLease() {
         hitAllocationGate(2);
     }
@@ -597,9 +615,10 @@ class L1VersionedJsonCacheReaderTest {
     }
     static final class MutableClock extends Clock {
         private final AtomicLong millis;
+        final AtomicInteger calls = new AtomicInteger();
         MutableClock(long value) { millis = new AtomicLong(value); }
         void set(long value) { millis.set(value); }
-        @Override public long millis() { return millis.get(); }
+        @Override public long millis() { calls.incrementAndGet(); return millis.get(); }
         @Override public Instant instant() { throw new AssertionError("No allocating Instant clock path"); }
         @Override public ZoneId getZone() { return ZoneOffset.UTC; }
         @Override public Clock withZone(ZoneId zone) { return this; }
