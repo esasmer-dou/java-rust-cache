@@ -3,6 +3,7 @@ package com.reactor.rust.cache.codegen;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.ByteArrayOutputStream;
@@ -158,6 +159,114 @@ class PackagedNativeProvenanceVerifierTest {
         assertDoesNotThrow(() -> PackagedNativeProvenanceVerifier.main(
                 new String[]{jar(entries(false)).toString(), contract().toString()}));
         assertThrows(IllegalArgumentException.class, () -> PackagedNativeProvenanceVerifier.main(new String[0]));
+    }
+
+    @Test
+    void acceptsCandidateButNeverInterchangesFullAndCandidateContracts() throws IOException {
+        Path narrowContract = Path.of(".github/native-provenance-rest-redis.properties");
+        Map<String, byte[]> candidate = candidateEntries();
+        assertEquals(4, PackagedNativeProvenanceVerifier.verify(jar(candidate), narrowContract));
+        assertThrows(IllegalStateException.class, () -> verify(candidate));
+        assertThrows(IllegalStateException.class,
+                () -> PackagedNativeProvenanceVerifier.verify(jar(entries(false)), narrowContract));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"features", "source.revision", "crate.version", "dubbo.abi", "artifact.variant"})
+    void candidateRejectsMismatchedSelectedPlatform(String field) throws IOException {
+        Map<String, byte[]> candidate = candidateEntries();
+        Properties invalid = read(candidate.get(sidecar("macos-arm64")));
+        invalid.setProperty(field, switch (field) {
+            case "features" -> "redis,outbound";
+            case "dubbo.abi" -> "7";
+            default -> "other";
+        });
+        candidate.put(sidecar("macos-arm64"), bytes(invalid));
+        assertThrows(IllegalStateException.class, () -> PackagedNativeProvenanceVerifier.verify(
+                jar(candidate), Path.of(".github/native-provenance-rest-redis.properties")));
+    }
+
+    @ParameterizedTest
+    @CsvSource({"windows-x64,false", "linux-x64,false", "linux-arm64,false", "macos-arm64,false",
+            "windows-x64,true", "linux-x64,true", "linux-arm64,true", "macos-arm64,true"})
+    void candidateRejectsPlatformRevisionOverrideDrift(String platform, boolean platformSidecar) throws IOException {
+        Map<String, byte[]> candidate = candidateEntries();
+        overrideRevision(candidate, platformSidecar, platform, "other");
+        var error = assertThrows(IllegalStateException.class, () -> PackagedNativeProvenanceVerifier.verify(
+                jar(candidate), Path.of(".github/native-provenance-rest-redis.properties")));
+        assertTrue(error.getMessage().contains(platform + ".source.revision must be"));
+        assertTrue(error.getMessage().contains(platformSidecar ? sidecar(platform) : ROOT));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void candidateAcceptsMatchingPlatformRevisionOverride(boolean platformSidecar) throws IOException {
+        Map<String, byte[]> candidate = candidateEntries();
+        overrideRevision(candidate, platformSidecar, "linux-arm64", "a".repeat(40) + " ");
+        assertEquals(4, PackagedNativeProvenanceVerifier.verify(
+                jar(candidate), Path.of(".github/native-provenance-rest-redis.properties")));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void fullKeepsIndependentPlatformRevisionOverrides(boolean platformSidecar) throws IOException {
+        Map<String, byte[]> full = entries(true);
+        overrideRevision(full, platformSidecar, "linux-arm64", "other");
+        assertEquals(4, verify(full));
+    }
+
+    private static void overrideRevision(Map<String, byte[]> entries, boolean platformSidecar,
+            String platform, String revision) throws IOException {
+        String selected = platformSidecar ? sidecar(platform) : ROOT;
+        Properties manifest = read(entries.get(selected));
+        if (!platformSidecar) {
+            manifest.putAll(read(entries.remove(sidecar(platform))));
+        }
+        manifest.setProperty(platform + ".source.revision", revision);
+        entries.put(selected, bytes(manifest));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"native/librust_hyper.so", "native/linux-x64/old.so",
+            "native/linux-arm64/librust_hyper-linux-arm64.so.bak", "native/windows-arm64/rust_hyper.dll",
+            "native/.DS_Store"})
+    void candidateRejectsUncontractedNativePayload(String resource) throws IOException {
+        Map<String, byte[]> candidate = candidateEntries();
+        candidate.put(resource, "stale-full-artifact".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        var error = assertThrows(IllegalStateException.class, () -> PackagedNativeProvenanceVerifier.verify(
+                jar(candidate), Path.of(".github/native-provenance-rest-redis.properties")));
+        assertTrue(error.getMessage().contains("Unexpected REST+Redis native JAR entry: " + resource));
+    }
+
+    @Test
+    void candidateAllowsJarDirectoryEntries() throws IOException {
+        Map<String, byte[]> candidate = candidateEntries();
+        candidate.put("native/", new byte[0]);
+        candidate.put("native/linux-x64/", new byte[0]);
+        assertEquals(4, PackagedNativeProvenanceVerifier.verify(
+                jar(candidate), Path.of(".github/native-provenance-rest-redis.properties")));
+    }
+
+    @Test
+    void fullContractRetainsHistoricalExtraResourceCompatibility() throws IOException {
+        Map<String, byte[]> full = entries(false);
+        full.put("native/librust_hyper.so", "legacy-resource".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        assertEquals(4, verify(full));
+    }
+
+    private static Map<String, byte[]> candidateEntries() throws IOException {
+        Map<String, byte[]> entries = entries(true);
+        for (String platform : BINARIES.keySet()) {
+            Properties manifest = read(entries.get(sidecar(platform)));
+            manifest.setProperty("artifact.variant", "rest-redis");
+            manifest.setProperty("features", "redis");
+            manifest.setProperty("dubbo.abi", "0");
+            manifest.setProperty("glowroot.abi", "0");
+            manifest.setProperty("source.revision", "a".repeat(40));
+            manifest.setProperty("crate.version", "0.1.0");
+            entries.put(sidecar(platform), bytes(manifest));
+        }
+        return entries;
     }
 
     private int verify(Map<String, byte[]> entries) throws IOException {

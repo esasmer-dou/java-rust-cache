@@ -31,6 +31,7 @@ public final class ProjectionWriterApplication {
                 .schedulerThreadStackBytes(properties.getLong(
                         prefix + ".scheduler-thread-stack-bytes", 256L * 1024L))
                 .firstRunTimeoutMillis(properties.getLong(prefix + ".first-run-timeout-ms", 60_000L))
+                .shutdownTimeoutMillis(properties.getLong(prefix + ".shutdown-timeout-ms", 5_000L))
                 .threadNamePrefix(properties.get(prefix + ".thread-name-prefix", "cache-writer"))
                 .shutdownThreadName(properties.get(prefix + ".shutdown-thread-name", "cache-writer-shutdown"))
                 .runOnce(properties.getBoolean(prefix + ".run-once"));
@@ -169,6 +170,7 @@ public final class ProjectionWriterApplication {
         private int schedulerThreads = 1;
         private long schedulerThreadStackBytes = 256L * 1024L;
         private long firstRunTimeoutMillis = 60_000L;
+        private long shutdownTimeoutMillis = 5_000L;
         private String threadNamePrefix = "cache-writer";
         private String shutdownThreadName = "cache-writer-shutdown";
         private ProjectionRefreshObserver observer = ProjectionRefreshObserver.console();
@@ -230,6 +232,14 @@ public final class ProjectionWriterApplication {
             return this;
         }
 
+        public Builder shutdownTimeoutMillis(long shutdownTimeoutMillis) {
+            if (shutdownTimeoutMillis <= 0) {
+                throw new IllegalArgumentException("shutdownTimeoutMillis must be positive");
+            }
+            this.shutdownTimeoutMillis = shutdownTimeoutMillis;
+            return this;
+        }
+
         public Builder shutdownThreadName(String shutdownThreadName) {
             this.shutdownThreadName = requireText(shutdownThreadName, "shutdownThreadName");
             return this;
@@ -273,6 +283,7 @@ public final class ProjectionWriterApplication {
                         .runOnce(runOnce)
                         .phaseAnchored(phaseAnchored)
                         .firstRunTimeoutMillis(firstRunTimeoutMillis)
+                        .shutdownTimeoutMillis(shutdownTimeoutMillis)
                         .threadNamePrefix(threadNamePrefix)
                         .observer(observer)
                         .build();
@@ -377,20 +388,24 @@ public final class ProjectionWriterApplication {
             if (!stopping.compareAndSet(false, true)) {
                 return;
             }
-            if (removeHook && hookRegistered) {
-                try {
-                    Runtime.getRuntime().removeShutdownHook(shutdownHook);
-                } catch (IllegalStateException ignored) {
-                    // JVM shutdown is already running; the hook owns cleanup.
-                }
-            }
+            boolean drained = false;
             try {
-                close("scheduler", scheduler);
+                // Do not swallow a drain failure and tear down a live callback's resources.
+                scheduler.close();
+                drained = true;
+                if (removeHook && hookRegistered) {
+                    try {
+                        Runtime.getRuntime().removeShutdownHook(shutdownHook);
+                    } catch (IllegalStateException ignored) {
+                        // JVM shutdown is already running; the hook owns cleanup.
+                    }
+                }
                 for (int index = resources.size() - 1; index >= 0; index--) {
                     close("resource", resources.get(index));
                 }
             } finally {
-                stopped.countDown();
+                if (drained) stopped.countDown();
+                else stopping.set(false); // Permit a retry after the callback finally returns.
             }
         }
 

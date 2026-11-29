@@ -10,6 +10,8 @@ final class VersionedJsonKeys {
 
     private static final int MAX_KEY_PART_BYTES = 256;
     private static final char[] HEX = "0123456789ABCDEF".toCharArray();
+    private static final long UNRESERVED_LOW = (1L << '-') | (1L << '.') | (0x3ffL << '0');
+    private static final long UNRESERVED_HIGH = 0x07fffffeL | (1L << 31) | (0x07fffffeL << 32);
 
     private VersionedJsonKeys() {}
 
@@ -49,6 +51,14 @@ final class VersionedJsonKeys {
         return namespace + ":v:" + version + ":idx:" + sanitize(indexName) + ":" + sanitize(indexValue);
     }
 
+    static String boundIndexSuffix(String name) {
+        if (name == null || name.isEmpty() || name.length() > MAX_KEY_PART_BYTES) return null;
+        for (int i = 0; i < name.length(); i++) {
+            if (!isUnreserved(name.charAt(i))) return null;
+        }
+        return ":idx:" + name + ":";
+    }
+
     static String metaKey(String namespace, String version) {
         return namespace + ":v:" + version + ":meta";
     }
@@ -61,6 +71,16 @@ final class VersionedJsonKeys {
     }
 
     static String sanitize(String value) {
+        if (value != null && !value.isEmpty() && value.length() <= MAX_KEY_PART_BYTES) {
+            for (int i = 0; i < value.length(); i++) {
+                if (!isUnreserved(value.charAt(i))) return sanitizeSlow(value);
+            }
+            return value;
+        }
+        return sanitizeSlow(value);
+    }
+
+    private static String sanitizeSlow(String value) {
         if (value == null || value.isBlank()) {
             throw new IllegalArgumentException("cache key part must not be blank");
         }
@@ -112,11 +132,8 @@ final class VersionedJsonKeys {
     }
 
     private static boolean isUnreserved(int value) {
-        return value >= 'a' && value <= 'z'
-                || value >= 'A' && value <= 'Z'
-                || value >= '0' && value <= '9'
-                || value == '.'
-                || value == '_'
-                || value == '-';
+        // Two constant ASCII bitsets keep the per-character JIT graph small; shifts use value modulo 64.
+        return value >= 0 && value < 128
+                && (((value < 64 ? UNRESERVED_LOW : UNRESERVED_HIGH) >>> value) & 1L) != 0;
     }
 }

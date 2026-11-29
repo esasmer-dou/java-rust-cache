@@ -3,6 +3,7 @@ package com.reactor.rust.cache.http;
 import com.reactor.rust.cache.api.CacheReadResult;
 import com.reactor.rust.cache.api.CacheReadSnapshot;
 import com.reactor.rust.cache.api.CacheReadValue;
+import com.reactor.rust.cache.api.DeferredCacheRead;
 import com.reactor.rust.json.ManagedJsonBodyProducer;
 import java.nio.ByteBuffer;
 import com.reactor.rust.http.JsonResponses;
@@ -22,8 +23,66 @@ public final class CacheResponses {
     private static final String DEFAULT_MISS_MESSAGE = "Redis snapshot is not available yet";
     private static final boolean PROBLEM_DETAILS = com.reactor.rust.config.PropertiesLoader.getBoolean(
             "reactor.cache.http.problem-details", false);
+    // Default on since the 2026-11-29 paired measurement (P03): 82 KB segment c64 RPS 0.996, p99 0.967, memory PASS.
+    // Small snapshots still copy (min-bytes below), so only large responses take the native path.
+    private static final boolean NATIVE_SNAPSHOTS = com.reactor.rust.config.PropertiesLoader.getBoolean(
+            "reactor.cache.http.native-snapshot-enabled", true);
+    private static final int NATIVE_SNAPSHOT_MIN_BYTES = Math.max(0,
+            com.reactor.rust.config.PropertiesLoader.getInt(
+                    "reactor.cache.http.native-snapshot-min-bytes", 64 * 1024));
 
     private CacheResponses() {}
+
+    /** Bind once per endpoint at startup; policy bodies have the same lifetime as static native routes. */
+    public static DeferredPolicy deferred(String missCode, String notReadyCode, boolean problemDetails) {
+        return new DeferredPolicy(missCode, notReadyCode, problemDetails);
+    }
+
+    public static final class DeferredPolicy {
+        private final String missCode;
+        private final String notReadyCode;
+        private final boolean problemDetails;
+        private final int miss;
+        private final int notReady;
+        private final int stale;
+        private final int error;
+
+        private DeferredPolicy(String missCode, String notReadyCode, boolean problemDetails) {
+            this.missCode = CacheResponsePolicy.requireText(missCode, "missCode");
+            this.notReadyCode = CacheResponsePolicy.requireText(notReadyCode, "notReadyCode");
+            this.problemDetails = problemDetails;
+            this.miss = register(CacheResponses.reply(CacheReadResult.miss(), missCode, notReadyCode, problemDetails));
+            this.notReady = register(CacheResponses.reply(CacheReadResult.cacheNotReady(), missCode, notReadyCode, problemDetails));
+            this.stale = register(CacheResponses.reply(CacheReadResult.stale(), missCode, notReadyCode, problemDetails));
+            this.error = register(problemDetails
+                    ? com.reactor.rust.http.ErrorResponses.from(new com.reactor.rust.exception.HttpErrorMapper.MappedError(
+                            503, "cache_unavailable", "Cache is temporarily unavailable"))
+                    : ResponseEntity.status(com.reactor.rust.http.HttpStatus.SERVICE_UNAVAILABLE,
+                            JsonResponses.error("cache_unavailable", "Cache read is temporarily unavailable")));
+        }
+
+        public ResponseEntity<?> reply(DeferredCacheRead read) {
+            Objects.requireNonNull(read, "read");
+            try (read) {
+                if (read.isReady()) return CacheResponses.reply(read.takeValue(), missCode, notReadyCode, problemDetails);
+                int id = read.submit(miss, notReady, stale, error, problemDetails);
+                RawResponse body = null;
+                try {
+                    body = RawResponse.deferredNativeResponse(id);
+                    return ResponseEntity.ok(body);
+                } catch (RuntimeException | Error failure) {
+                    if (body != null) body.close();
+                    else com.reactor.rust.bridge.NativeBridge.discardNativeResponse(id);
+                    throw failure;
+                }
+            }
+        }
+
+        private static int register(ResponseEntity<RawResponse> response) {
+            return RawResponse.registered(response.getBody().getBody(), response.getBody().getHeaders(),
+                    response.getStatus().getCode()).getNativeId();
+        }
+    }
 
     /** Applies the startup-selected error policy without copying borrowed L1 bodies. */
     public static ResponseEntity<?> reply(CacheReadValue value, String missCode, String notReadyCode) {
@@ -62,19 +121,25 @@ public final class CacheResponses {
     public static ResponseEntity<?> ownedJson(CacheReadSnapshot snapshot, String missCode, String notReadyCode) {
         Objects.requireNonNull(snapshot, "snapshot");
         try {
-            CacheResponsePolicy.requireText(missCode, "missCode");
-            CacheResponsePolicy.requireText(notReadyCode, "notReadyCode");
-            if (snapshot.hit()) return ResponseEntity.ok(new SnapshotProducer(snapshot));
+            validateCode(missCode, "missCode");
+            validateCode(notReadyCode, "notReadyCode");
+            if (snapshot.hit()) return snapshotResponse(snapshot);
             snapshot.close();
             return json(emptyResult(snapshot), missCode, notReadyCode);
         } catch (RuntimeException | Error failure) { snapshot.close(); throw failure; }
+    }
+
+    private static void validateCode(String value, String name) {
+        // Error codes usually start with printable ASCII; no trimming is needed on a hit.
+        if (value != null && !value.isEmpty() && value.charAt(0) > 0x20 && value.charAt(0) < 0x7f) return;
+        CacheResponsePolicy.requireText(value, name);
     }
 
     public static ResponseEntity<?> ownedProblem(CacheReadSnapshot snapshot) {
         Objects.requireNonNull(snapshot, "snapshot");
         try {
             if (snapshot.hit()) {
-                ResponseEntity<?> response = ResponseEntity.ok(new SnapshotProducer(snapshot));
+                ResponseEntity<?> response = snapshotResponse(snapshot);
                 return snapshot.status() == CacheReadResult.Status.STALE_HIT ? response.header("X-Cache-Stale", "true") : response;
             }
             snapshot.close();
@@ -91,14 +156,32 @@ public final class CacheResponses {
         };
     }
 
+    private static ResponseEntity<?> snapshotResponse(CacheReadSnapshot snapshot) {
+        // Handle registration and its JNI release callback cost more than a small direct-buffer copy.
+        int id = NATIVE_SNAPSHOTS && nativeSnapshotEligible(snapshot.length(), NATIVE_SNAPSHOT_MIN_BYTES)
+                ? snapshot.tryTransferNativeResponse() : 0;
+        if (id == 0) return ResponseEntity.ok(new SnapshotProducer(snapshot));
+        RawResponse body = null;
+        try {
+            body = RawResponse.ownedNativeResponse(id);
+            return ResponseEntity.ok(body);
+        } catch (RuntimeException | Error failure) {
+            if (body != null) body.close();
+            else com.reactor.rust.bridge.NativeBridge.discardNativeResponse(id);
+            throw failure;
+        }
+    }
+
+    static boolean nativeSnapshotEligible(int length, int minimumBytes) {
+        return length > 0 && length >= minimumBytes;
+    }
+
     private record SnapshotProducer(CacheReadSnapshot snapshot) implements ManagedJsonBodyProducer {
         public int write(ByteBuffer out, int offset) {
             try {
                 // Header-only overflow must retain even an empty body's ownership for retry.
                 if (offset > out.capacity()) return -snapshot.length();
-                int written = snapshot.writeTo(out, offset);
-                if (written >= 0) snapshot.close();
-                return written;
+                return snapshot.writeAndCloseTo(out, offset);
             } catch (RuntimeException | Error failure) { snapshot.close(); throw failure; }
         }
         public void close() { snapshot.close(); }

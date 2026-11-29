@@ -15,7 +15,6 @@ Redis anahtarları, topolojileri ve varsayılanlar değişmez. [Geçiş ayrınt�
 
 [Kullanım rehberi](docs/versioned-l1.tr.md) · [Sürüm notları](docs/RELEASE_NOTES_v0.9.3.tr.md)
 
-
 Yeni kullanım rehberi: [Açık ve sınırlı işlemler](docs/functional-operations.tr.md).
 
 Native paket uyumluluğu: [Native platformlar ve başlangıç uyumluluğu](docs/native-availability.tr.md).
@@ -231,6 +230,28 @@ try (RustCache cache = RustCaches.create()) {
 
 ## Versioned JSON Snapshot API
 
+L1 üzerinden dönen HTTP yanıtlarında `CacheResponses.reply(...)`, `0.10.0` ile büyük
+snapshot'ları varsayılan olarak native devreder (29.11.2026 eşli ölçüm, 64 bağlantıda
+82 KB yanıt: RPS 0,996, p99 0,967, bellek değişmedi).
+`reactor.cache.http.native-snapshot-min-bytes=65536` değerinden küçük yanıtlar
+sahipliği izlenen doğrudan tampon kopyasında kalır; koruma, küçük yanıtlardaki ek
+handle ve JNI yaşam döngüsü işini önler. Her yanıtta kopya yolunu korumak için
+başlangıçta `reactor.cache.http.native-snapshot-enabled=false` ayarlayın. L1 kayıt
+boyutu bütçesini payload ile eşleştirin. Java iş mantığı, hata politikası ve HTTP
+içeriği değişmez.
+
+Devredilen yanıt, son taşıma referansı bırakılana kadar L1 kaydını ve yanıt byte
+bütçesini tutar. TTL dolması veya reader yenilemesi bu verinin üzerine yazamaz.
+Devrettiğiniz snapshot'ı kendiniz kapatmayın. Güncel native kaynak kodu, snapshot
+ve bütçeyi iç içe iki nesne yerine tek sahiplik nesnesinde tutar. Böylece her
+devredilen yanıtta bir native nesne tahsisi kalkar. Bu, belirli bir RSS düşüşü
+vaadi değildir; varsayılan kopya yolu değişmez. Bu iç iyileştirme için aynı
+kaynaktan üretilmiş native binary gerekir.
+Senkron Java handler tamamlanırken istemci bağlantısı kesilirse, teslim edilemeyen
+sonuç native handle'ı ve tamponu bırakır. Sonuç kuyruğa verilmişken HTTP isteğinin
+iptal edilmesi de bu kapsamdadır. Temizlik için yeni zamanlayıcı veya ek worker
+gerekmez.
+
 Kaynak kodda her kilit alımı farklı ve sınırlı uzunlukta bir sahiplik token'ı alır.
 JVM için 128 bit rastgele bir önek yalnız bir kez üretilir. Her alımı atomik bir
 sıra numarası ayırır. Yenileme işleri her çalışmada ortak rastgele sayı üretecini
@@ -250,11 +271,58 @@ Ortak zamanlayıcı, yalnız kendi yenileme zamanı gelen kilidi yeniler. Kilit 
 alındıysa araya gereksiz Redis çağrısı girmez ve yayın bu çağrıyı beklemez.
 Uzun işlerde TTL yenilemesi ve fencing kontrolü korunur.
 
-`0.9.0` sürümünde isteğe bağlı native snapshot birleştirme desteği bulunur.
-Varsayılan olarak kapalıdır. Kendi yükünüzü ölçtükten sonra
-`reactor.cache.redis.snapshot-batch-enabled=true` veya
-`REACTOR_CACHE_REDIS_SNAPSHOT_BATCH_ENABLED=true` ile seçebilirsiniz.
-Bu seçenek açıkça etkinleştirilir; önerilen production varsayılanı değildir.
+Kaynak kodda, otomatik yenilenecek iş kalmadığında yenileme thread'i 30 saniye
+sonra durur. Elle alınmış açık bir `tryAcquire` kilidi bu thread'i açık tutmaz.
+Sonraki korumalı iş bu thread'i yeniden başlatır. İş sürerken yenileme zamanlaması
+korunur. Uzun TTL kullanılması bunu değiştirmez. Cache kapatıldığında thread de
+kapatılır. Yeni property veya executor tanımlamanız gerekmez.
+Bu düzenleme boşta kalan thread'i kaldırır. Kesin bir RSS düşüşü vaat etmez ve
+Redis kilidinin süresini değiştirmez. Yalnız `tryAcquire` çağırmak, kilidi otomatik
+yenilemeyi yine başlatmaz.
+
+**Deneysel native kilit yenileme (kaynak kod).** Varsayılan Java zamanlayıcısıdır.
+`-Dreactor.cache.lock.native-renewal=true` ile seçin ve aşağıdaki ayrı snapshot-batch
+ayarını da açın. Seçici yalnız JVM property'sidir; ortam değişkeni karşılığı yoktur.
+Kilit yöneticisi oluşturulurken okunur; uygulama başlamadan ayarlayın. Varsayılana
+dönmek için kaldırın veya `false` yapıp yeniden başlatın. Birbiriyle uyumlu Java ve
+native dosyaları kullanın. Redis ABI 6 ve mevcut JNI imzaları değişmez.
+Doğruluk kanıtı, performans veya yayın kabulü anlamına gelmez.
+
+Native yenileme yalnız standalone Redis üzerinde, 300 ms ile 24 saat arasında
+kilit TTL'i kullanan fenced snapshot-batch işleri içindir; örneğin
+`refreshSnapshotWithLock` / `runSnapshotChecked`. Native Redis async runtime'ı,
+normal async okuma kullanımıyla önceden başlamış olmalıdır. Yeni runtime
+başlatılmaz ve otomatik Java fallback yapılmaz. Yalnız senkron/yazma kullanan
+writer varsayılanda kalsın; hazırlık için yapay okuma eklemeyin. Cold runtime,
+eksik native destek, uyumsuz topoloji/iş veya geçersiz TTL, iş callback'i
+çalışmadan hata verir. Elle `tryAcquire` otomatik yenilemeyi yine başlatmaz.
+
+Process genelinde en çok 128 lease tutulur. Anahtar/sahiplik için tutulan kapasite
+toplam 64 KiB, tek lease için birlikte 2 KiB ile sınırlıdır. Bunlar RSS sınırı
+değildir. Mevcut write connection/in-flight bütçeleri kullanılır; ayrı bağlantı
+veya Java timer'ı ayrılmaz. Kapasite, iletişim veya sahiplik hatası lease'i kalıcı
+olarak geçersiz kılar; iş yeniden alınmaz, otomatik retry/replay yapılmaz.
+Commit/release öncesinde yenilemenin durduğu doğrulanır; sahiplik ve fencing
+kontrolleri korunur. Drain onaylanmadıysa commit başarılı sayılmamalıdır.
+
+Yeni iş kabulünü durdurun; Java scheduler'ını boşalttıktan sonra kilitleri/cache'i
+ve bağımlı kaynakları kapatın. Scheduler drain zaman aşımında callback kaynakları
+açık kalmalıdır. Native async completion callback'leri tek Redis worker'ında
+inline çalışır; bloklanmamalıdır. Renewal extension sürüm 2 ile (Redis ABI yine 6)
+bu runtime'dan senkron native renewal start/stop, lease commit/close ve
+cache/manager close, kontrol durumu değiştirilmeden reddedilir. Client, lease
+handle ve bekleyen işlemler korunur; dış sahip uygulama/shutdown thread'inden
+yeniden kapatabilir. Otomatik executor oluşturulmaz veya seçilmez. Kimlik kontrolü
+başka Tokio runtime'larını reddetmez. Dış thread'de tek lease stop için drain
+sınırı 5 saniyedir. Native client close, lease'ler arasında tek süreyi paylaşır;
+Java yöneticisi ise lease'leri tek tek kapatır. Toplam shutdown için 5 saniye
+garantisi yoktur. Native Redis runtime'ı idle/client close sonrası process boyunca
+kalır; yukarıdaki 30 saniyelik Java thread retirement bu runtime'ı durdurmaz.
+
+Native snapshot birleştirme `0.9.0` ile geldi; `0.10.0` ile varsayılan olarak
+açıktır (29.11.2026 canlı yazıcı altında eşli okuyucu ölçümü: gerileme yok).
+Kapatmak için `reactor.cache.redis.snapshot-batch-enabled=false` veya
+`REACTOR_CACHE_REDIS_SNAPSHOT_BATCH_ENABLED=false` kullanın.
 `refreshSnapshotWithLock` ve üretilen projection materializer'ları, uygun native
 dosya varsa standalone/Sentinel üzerinde bu yolu kullanır. Küçük yenileme için
 kilit, token, veri, sürüm ve kilit bırakma ayrı ayrı gönderilmez. İki yazma çağrısı
@@ -266,6 +334,41 @@ ve mevcut JNI imzaları değişmez. Yeni yol için birlikte üretilmiş native d
 kullanın. Bu açıklama, eski yayınlanmış pakette özelliğin bulunduğu veya her
 ortamda aynı gecikmenin elde edileceği anlamına gelmez.
 
+Güncel kaynak kodda, Rust'ın tuttuğu snapshot partisi için 1 MiB sınır bulunur.
+Anahtarın ve payload'ın ayrılmış kapasitesi bu hesaba girer. Her kayıt için
+64 byte ek pay ayrılır. Kayıt sayısı sınırı, partiyi daha erken gönderebilir.
+Sınıra sığmayan `byte[]` kayıt, payload Rust'a kopyalanmadan reddedilir.
+Callback içinde hatayı yakalasanız bile bu yenileme başarısız sayılır.
+Önceki tamamlanmış sürüm aktif kalır. Kilit bırakılır. Daha önce gönderilmiş
+eksik sürüm verisi yayımlanmaz ve kendi TTL süresi dolunca silinir.
+
+Güncel kaynakta dolu native parti, kayıt sayısı veya byte sınırına ulaşınca
+gönderilir. Yalnız son eksik parti, aktif sürüm işaretçisiyle birlikte atomik
+yayımlanır. Örneğin `batchSize=64` ve 128 küçük kayıt için dört yazma çağrısı
+gerekir: kilidi almak, iki dolu partiyi göndermek ve işaretçiyi yayımlamak.
+Bu sayı, scriptleri hazır standalone Redis içindir. Kilit yenileme veya iletişim
+hatası içermez. Kayıt sayısı ve byte sınırı büyümez.
+
+Önceki partiler, sürümlü anahtarları yayın öncesinde yazabilir. Aktif sürümü
+gösteren işaretçi, yalnız kilit ve token kontrolüyle yapılan yayın başarılı olursa değişir.
+Okuyucu yalnız yayımlanmış snapshot'ı okumalıdır; tamamlanmamış sürümü okumamalıdır.
+Üretici hata verirse bekleyen veri atılır. Yazılmış ama yayımlanmamış anahtarlar
+kendi TTL süresi dolunca silinir. Sonucu belirsiz kalan yazma işlemi kendiliğinden
+tekrarlanmaz. Bu değişiklik, güncel kaynaktan derlenen native dosya gerektirir.
+Önceden yayımlanmış paketin davranışını değiştirmez.
+
+Bu sınır, her çağrıda 1 MiB bellek ayrıldığı anlamına gelmez. Toplam RSS sınırı da
+değildir. Java girdisi, geçici kodlama alanı, Redis iletişimi ve eş zamanlı işler
+ayrı bellek kullanır. Tek kayıt sınıra sığmıyorsa kaydı küçültün veya veriyi ayrı
+projection'lara bölün. Varsayılan yol, Java API'si ve Redis ABI 6 değişmez.
+Bu koruma, güncel kaynaktan derlenmiş native dosya gerektirir. Henüz yeni bir
+sürüm olarak yayımlanmamıştır.
+
+Güncel kaynakta her başarılı Redis `SET` yanıtı için geçici heap alanı ayrılmaz.
+Snapshot anahtarları, son byte uzunluğuna göre baştan kapasite ayırır.
+Yeni property veya Java API'si gerekmez. Hata yanıtları, toplam yanıt boyutu sınırı
+ve yazma işlemini kendiliğinden tekrarlamama kuralı korunur. Bunlar iç bellek
+tahsislerini azaltır. Uygulamanın RSS değerinin mutlaka düşeceği anlamına gelmez.
 
 Bu yol şu senaryo için doğru seçimdir:
 
@@ -385,6 +488,44 @@ interface CustomerCacheReads {
 
 `@EnableRustCache` tek bir managed native cache bean'i üretir. `@GenerateProjectionReader`, bound
 reader implementasyonunu üretir. Projection ve index adları başlangıçta bir kez çözülür.
+### JNI Worker'ı Bekletmeden Okuma (Güncel Kaynak)
+
+Redis yanıtı beklenirken JNI worker başka isteğe geçebilsin istiyorsanız dönüş tipini
+`CompletionStage<CacheReadResult>` seçin. Üretilen reader mevcut, sınırlı Rust Redis
+runtime'ını kullanır. Ek bir Java executor gerekmez.
+
+```java
+@GenerateProjectionReader(rootPrefix = "sample.cache.customer", restBean = true)
+interface CustomerCacheReads {
+    @ProjectionIdRead(projection = "detail")
+    java.util.concurrent.CompletionStage<CacheReadResult> customer(long id);
+
+    @ProjectionIndexRead(projection = "segment", index = "segment")
+    java.util.concurrent.CompletionStage<CacheReadResult> bySegment(String segment);
+}
+```
+
+Handler doğrudan stage döndürmelidir. `join()` veya `get()` çağırmayın; bunlar
+beklemeyi yeniden Java thread'ine taşır. Tamamlanma fonksiyonlarını kısa tutun.
+Redis sonucunu işleyen thread üzerinde bloklayan DB çağrısı veya ağır JSON dönüşümü
+yapmayın. Native eşzamanlı işlem sınırları ve timeout'lar geçerlidir. Hata, stage
+üzerinden iletilir; arka planda senkron yola geçilmez. Mevcut senkron metotlar
+korunur. Bağlanmış reader'larda `getByIdAsync`, `getMetaAsync`; bağlanmış index'te
+`getAsync` kullanılabilir.
+
+Bu, açık bir API seçimidir. Profil varsayılanı veya hızlanma garantisi değildir.
+Bir CPU ile yapılan sample HTTP karşılaştırması RPS, p99 ve bellek sınırlarını
+geçmedi. Bu nedenle sample handler'ları senkron kaldı. Async okuma, completion
+stage nesneleri üretir. Callback teslimini güvenceye almak için ortak bir Java
+timeout zamanlayıcısı da kullanır. Redis I/O ve kendi timeout'u ayrı Rust
+runtime'ında yürür. Production rotasını değiştirmeden önce HTTP akışının tamamını
+aynı CPU ve bellek sınırlarıyla ölçün.
+
+L1 açıksa bu sonuç API'si güvenli bir byte dizisi kopyası döndürür. İptal edilen
+stage üzerinden native snapshot sahipliği devretmez. Sahiplik devri gerekiyorsa
+mevcut açık snapshot API'sini kullanın. Bu kaynak değişikliği yayımlanmış `0.9.2`
+paketinde bulunmaz. Yeni reader üretimini içeren uyumlu bir derleme gerekir.
+
 Reader kontratı başka bir interface'teki generic olmayan annotation'lı metotları miras alabilir.
 Default yardımcı metotlar olduğu gibi kalır. Generic reader kontratı, boş prefix veya geçersiz
 generated class adı varsa build durur. Runtime reflection fallback kullanılmaz.
@@ -476,6 +617,72 @@ yoktur; HTTP yanıt byte'ları otomatik cache'lenmez. `allowL1=true` yalnız yap
 verir; max-entries yoksa veya sıfırsa Redis-only kalır. Yapılandırılmış slab, process başına sınırlı
 native bellek kullanır. Bu yardımcı yeni L1 varsayılanı veya yeni ABI eklemez.
 
+#### Native Beklemeli HTTP Okumaları (Yalnız Güncel Kaynak)
+
+Güncel kaynak, üretilen ID ve indeks okumalarında `DeferredCacheRead` tipini de
+destekler. Bu yol, `CompletionStage<CacheReadResult>` yolundan ayrıdır. Java
+handler okumayı ve hata politikasını seçer. Rust, snapshot sürümünü çözer ve
+veri GET yanıtını bekler. Gövdeyi Java payload dizisi veya Java completion
+callback'i üretmeden HTTP'ye verir. Her iki Redis beklemesinde de JNI worker serbesttir.
+
+```java
+// Üretilen reader kontratı:
+@ProjectionIdRead(projection = "detail")
+DeferredCacheRead customerDeferred(long id);
+
+// Controller alanı: bu politikayı her istekte değil, başlangıçta oluşturun.
+private final CacheResponses.DeferredPolicy replies = CacheResponses.deferred(
+        "customer_not_found", "cache_not_ready", false);
+
+// Controller metot gövdesi:
+return replies.reply(reads.customerDeferred(customerId));
+```
+
+Reader kontratında `com.reactor.rust.cache.api.DeferredCacheRead` kullanın.
+Bunlar reader ve controller için ayrı parçalardır. Tek sınıfa konmaz.
+`false` değerini doğrudan kopyalamak yerine mevcut hata politikası seçiminizi
+koruyun. Politika, ortak hata gövdelerini başlangıçta kaydeder. Her okuma tek
+kullanımlıktır. Sonucu `reply` metoduna bir kez verin. Göndermeden vazgeçerseniz
+kapatın. Gönderilen gövdenin sahibi HTTP yaşam döngüsüdür. Bağlantı kapanınca
+veya süre dolunca kaynaklar bırakılır. L1 hit mevcut sahiplik yolunda kalır.
+Bu API, L1'i kendiliğinden açmaz.
+
+Deferred ve public async okumalar aynı sınırlı bağlantı havuzunu ve aktif istek
+sınırını paylaşır. Doğrudan key ile okumada tek sunucu için hazır bir bağlantı varsa JNI, GET komutunu
+beklemeden bir kez göndermeyi dener. Havuz iznini, soketin hazır olmasını veya
+Redis yanıtını beklemez. Havuz meşgulse mevcut sınırlı async bekleme yolu kullanılır.
+Kalan yazma, yeni bağlantı kurulumu ve yanıt okuma işlemleri Rust HTTP future'ı
+içinde beklenir. Boştaki soket, yalnız farklı bir çalışma döngüsüne
+geçtiğinde o döngünün I/O sürücüsüne kaydedilir. Aynı döngüde tekrar kullanılırken
+yeniden kayıt gerekmez. Açık bağlantıyla okuma için ek görev,
+actor kuyruğu, Java callback'i veya ikinci soket havuzu gerekmez. RESP çözümlemesini
+HTTP future'ı ilerletir. Bu yol, büyük payload'lar için ayrı CPU yürütücüsü değildir.
+Yanıt boyutu ve toplam byte bütçesi korunur. İptalde aktif istek izni bırakılır.
+Tamamlanmamış soket havuza dönmez; kapatılır. Yalnız tamamı tüketilen yanıttan
+sonra bağlantı tekrar kullanılır. HTTP kapanınca diğer Redis çağrılarının havuzu
+kapanmaz. Boştaki soketler yeni HTTP döngüsüne veya public async Redis döngüsüne
+aktarılabilir. Aktarım sırasında okunmamış RESP verisi varsa veri atılmaz;
+bağlantı reddedilip kapatılır. Sentinel/Cluster mevcut ayrı yürütücü yolunu korur.
+Snapshot okumaları ilk kullanımda kaydedilen bir native plan kullanır. Her Redis
+client en fazla 256 farklı plan tutar. Client kapanınca planlar bırakılır.
+Mevcut sürüm önbelleği süresi, metadata yenileme sıklığını belirlemeye devam eder.
+Senkron okumadaki gibi, çağrı başında seçilen snapshot o okumaya bağlı kalır.
+Metadata yenileme süresinin dolması, gönderilmiş GET'i iptal etmez ve sağlam
+bağlantıyı kapatmaz. Sonraki okumalar güncel sürümü kontrol eder. Veri yaşı sınırı
+ayrıdır. Gövde okunmadan önce ve okunduktan sonra kontrol edilir.
+Aynı anda gelen yenilemeler tek işlemde birleşir. `invalidateVersionCache()`
+native planı da geçersiz kılar. Önceden başlamış bir yenileme eski sürümü yeniden
+yayımlayamaz. Eksik metadata önbelleğe alınmaz. Veri yaşı, stale yanıt politikası,
+key kodlama ve hata gövdeleri korunur. Senkron ve public async API'lerin mevcut
+davranışı değişmez.
+
+Bu yol için güncel cache, REST ve native kaynaklar birlikte kullanılmalıdır.
+Yayımlanmış cache `0.9.2` paketinde ve onun native binary'sinde bulunmaz.
+Mevcut JNI imzaları ve ABI numaraları değişmedi. Ancak yeni native export'lar
+gerekir. Yeni derlenen çağıran kodu eski SO/DLL ile birleştirmeyin. Eşit kaynaklı
+p99 kabulü açık olduğu için sample'ın senkron varsayılanı korunur. Otomatik
+fallback yoktur. Async kullanımın her iş yükünü hızlandırdığı iddia edilmez.
+
 ## Writer-Side Boilerplate Helpers
 
 `java-rust-cache`, cache process'leri için küçük helper sınıflar da taşır. Bunlar bilinçli olarak açık tutulur:
@@ -492,6 +699,12 @@ native bellek kullanır. Bu yardımcı yeni L1 varsayılanı veya yeni ABI eklem
 - `ProjectionRefreshScheduler`: Projection schedule, run-once mode, Redis lock sonucu loglama ve TTL/config uyarılarını yönetir.
 - `JsonWriter`: UTF-8 JSON escaping ve primitive field helper sağlar. Domain JSON alanlarına uygulama karar verir.
 - `JdbcRepository`: `DataSource` etrafında connection/query/page/lifecycle boilerplate kodunu azaltır.
+  Gruplanmış snapshot genellikle küçük sonuç sınırını aşıyorsa repository içinde bir kez
+  `GroupQuery.cursor(sql)` tanımlayın. Ön kontrol sorgusu çalışmaz. Tek SELECT açılır ve
+  satırlar sınırlı parçalarla alınır. Küçük sonuç yolu için
+  `GroupQuery.bounded(sql, probeRows, orderBy)` kullanılmaya devam eder.
+  İki yol da grup/satır sınırlarını ve callback ömrünü korur. Tüketilen callback tekrarlanmaz.
+  Cursor transaction'ı kapanış gerektirir. Daha az SELECT, tek başına daha düşük RSS veya gecikme garantisi değildir.
 - `HikariDataSources`: `sample.db.*` benzeri property'lerden Hikari pool oluşturabilir. Hikari opsiyonel dependency'dir. Reader-only servislerin Hikari yüklemesi gerekmez.
 
 Örnek:
@@ -542,6 +755,21 @@ Buffer boyut sınırı ve sıfırlama davranışı korunur. Yeni property, threa
 veya thread başına kalıcı buffer eklenmez. Ayrı ve isteğe bağlı SWAR writer bu
 değişiklikle açılmaz. Encode maliyetinin azalması; DB, Redis kilidi, yayın işlemi
 ve JVM derleme süresinin refresh işinden kalktığı anlamına gelmez.
+
+Sabit JSON yapısını yazarken alt sınıfta
+`literal("{\"customer\":{")` ile bir `static final JsonLiteral` alanı
+hazırlayabilirsiniz. Yazmak için `appendTo(out)` çağırın. Hazırlanan metin en
+fazla 16 KiB olabilir. Bu yolu yalnız güvenilir, sabit JSON parçaları için
+kullanın. Uygulama değerlerini `JsonField.string(...)` veya `quote(...)` ile
+yazın. Böylece kullanıcı girdisindeki tırnaklar doğru kaçışla yazılır. Yeni
+property, worker veya thread başına kalıcı buffer gerekmez.
+
+Cursor okumasında kayıt sayısı ancak sonunda belli oluyorsa
+`out.reserveNonNegativeInt()` ile sıfır için yer ayırın. JSON tamamlanınca
+`out.toByteArrayWithNonNegativeInt(offset, count)` çağırın. Bu metot, ara diziyi
+önce kaydırmadan bağımsız sonuç dizisini oluşturur. Sıfır kopya değildir; son
+`byte[]` ve mevcut çıktı boyut sınırı korunur. Eski append, backpatch ve
+`toByteArray()` metotlarının davranışı değişmez.
 
 Tüm key'ler Java system property, environment variable veya `Properties` object üzerinden verilebilir.
 

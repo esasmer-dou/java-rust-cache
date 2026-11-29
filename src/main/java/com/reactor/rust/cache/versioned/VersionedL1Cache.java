@@ -270,6 +270,8 @@ public final class VersionedL1Cache implements AutoCloseable {
             this.cache = cache; this.memory = memory; this.slot = slot; this.offset = offset;
         }
         protected void copyTo(ByteBuffer out, int destination) { out.put(destination, memory, offset, length()); }
+        protected ByteBuffer nativeBuffer() { return memory; }
+        protected int nativeOffset() { return offset; }
         protected void release() {
             VersionedL1Cache previous = cache;
             cache = null; memory = null;

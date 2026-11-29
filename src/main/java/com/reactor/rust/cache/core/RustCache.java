@@ -10,6 +10,7 @@ import com.reactor.rust.cache.lock.RustCacheLocks;
 import com.reactor.rust.cache.versioned.VersionedJsonCacheReader;
 import com.reactor.rust.cache.versioned.VersionedJsonCacheWriter;
 
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
@@ -99,6 +100,40 @@ public final class RustCache implements RustCacheReader, RustCacheWriter, AutoCl
     public String getString(String key) {
         byte[] value = getBytes(key);
         return value == null ? null : new String(value, StandardCharsets.UTF_8);
+    }
+
+    /** Native HTTP handoff for explicit pass-through reads; no Java body array or completion future. */
+    public int getDeferredJson(String key, int miss, int stale, int error,
+                               long freshUntilMillis, boolean serveStale, boolean staleHeader) {
+        ensureOpen();
+        requireRead();
+        return NativeRedisBridge.getDeferredJson(clientId, requireKey(key), miss, stale, error,
+                freshUntilMillis, serveStale, staleHeader);
+    }
+
+    /** Metadata plans are bounded and owned by this native client, not a process-global registry. */
+    public int registerDeferredVersion(String namespace, long cacheMillis, long maxAgeMillis, boolean serveStale) {
+        ensureOpen(); requireRead();
+        return NativeRedisBridge.registerDeferredVersion(clientId, namespace, cacheMillis, maxAgeMillis, serveStale);
+    }
+
+    public void invalidateDeferredVersion(int planId) {
+        ensureOpen(); requireRead();
+        NativeRedisBridge.nativeInvalidateDeferredVersion(clientId, planId);
+    }
+
+    public int getDeferredVersionedJson(int planId, String suffix, int miss, int notReady,
+                                        int stale, int error, boolean staleHeader) {
+        ensureOpen(); requireRead();
+        return NativeRedisBridge.nativeGetDeferredVersionedJson(clientId, planId, suffix,
+                miss, notReady, stale, error, staleHeader);
+    }
+
+    public int getDeferredVersionedJsonById(int planId, long id, int miss, int notReady,
+                                            int stale, int error, boolean staleHeader) {
+        ensureOpen(); requireRead();
+        return NativeRedisBridge.getDeferredVersionedJsonById(clientId, planId, id,
+                miss, notReady, stale, error, staleHeader);
     }
 
     @Override
@@ -240,6 +275,60 @@ public final class RustCache implements RustCacheReader, RustCacheWriter, AutoCl
                 && NativeRedisBridge.supportsSnapshotBatch();
     }
 
+    public long createOwnedSnapshot(String namespace, String version, long ttl, int count) {
+        ensureOpen();
+        requireWrite();
+        return supportsSnapshotBatch() && NativeRedisBridge.supportsOwnedSnapshotBatch()
+                ? NativeRedisBridge.createOwnedSnapshot(clientId, namespace, version, ttl, count) : 0;
+    }
+
+    public void putOwnedSnapshot(long batch, int kind, long id, String name, String value, byte[] json) {
+        ensureOpen();
+        requireWrite();
+        NativeRedisBridge.putOwnedSnapshot(clientId, batch, kind, id, name, value, Objects.requireNonNull(json, "json"));
+    }
+
+    public boolean supportsOwnedSnapshotDirect() {
+        return supportsSnapshotBatch() && NativeRedisBridge.supportsOwnedSnapshotBatch()
+                && NativeRedisBridge.supportsOwnedSnapshotDirect();
+    }
+
+    /** Copies a bounded direct range into native-owned storage in one JNI append, without replay. */
+    public void putOwnedSnapshotDirect(long batch, int kind, long id, String name, String value,
+            ByteBuffer json, int offset, int length) {
+        ensureOpen();
+        requireWrite();
+        if (!supportsOwnedSnapshotDirect()) {
+            throw new RedisCacheException("Native direct snapshot append is unavailable");
+        }
+        NativeRedisBridge.putOwnedSnapshotDirect(clientId, batch, kind, id, name, value, json, offset, length);
+    }
+
+    public int commitOwnedSnapshot(long batch, String key, String owner, long fence) {
+        ensureOpen();
+        requireWrite();
+        return NativeRedisBridge.commitOwnedSnapshot(clientId, batch, key, owner, fence);
+    }
+
+    /** Optional fused JSON-plan encoding and owned append; not part of the Redis ABI version. */
+    public boolean supportsOwnedSnapshotPlan() {
+        return supportsSnapshotBatch() && NativeRedisBridge.supportsOwnedSnapshotBatch()
+                && NativeRedisBridge.supportsOwnedSnapshotPlan();
+    }
+
+    /** Borrows a direct packet at offset zero for one synchronous JNI encode+append, without replay. */
+    public void putOwnedSnapshotPlan(long batch, int kind, long id, String name, String value,
+            int planId, ByteBuffer packet, int length) {
+        ensureOpen();
+        requireWrite();
+        if (!supportsOwnedSnapshotPlan()) {
+            throw new RedisCacheException("Native JSON-plan snapshot append is unavailable");
+        }
+        NativeRedisBridge.putOwnedSnapshotPlan(clientId, batch, kind, id, name, value, planId, packet, length);
+    }
+
+    public void closeOwnedSnapshot(long batch) { NativeRedisBridge.closeOwnedSnapshot(clientId, batch); }
+
     public long beginSnapshot(String key, String owner, String fence, long ttl) {
         ensureOpen();
         requireWrite();
@@ -257,6 +346,16 @@ public final class RustCache implements RustCacheReader, RustCacheWriter, AutoCl
         ensureOpen();
         requireWrite();
         return NativeRedisBridge.renewLock(clientId, requireKey(key), ownerToken, ttlMillis);
+    }
+
+    /** Internal lock control: opt-in, standalone fenced snapshots, existing async runtime only. */
+    public long startNativeSnapshotRenewal(String key, String ownerToken, long ttlMillis) {
+        ensureOpen();
+        requireWrite();
+        if (!supportsSnapshotBatch()) {
+            throw new RedisCacheException("Native renewal requires standalone fenced snapshot-batch support");
+        }
+        return NativeRedisBridge.startLeaseRenewal(clientId, requireKey(key), ownerToken, ttlMillis);
     }
 
     public boolean releaseLock(String key, String ownerToken) {
@@ -292,16 +391,20 @@ public final class RustCache implements RustCacheReader, RustCacheWriter, AutoCl
     }
 
     @Override
-    public synchronized void close() {
-        if (!closed) {
-            try {
-                RustCacheLocks currentLocks = locks;
-                if (currentLocks != null) {
-                    currentLocks.close();
+    public void close() {
+        if (closed) return;
+        NativeRedisBridge.requireExternalLeaseControlThread();
+        synchronized (this) {
+            if (!closed) {
+                try {
+                    RustCacheLocks currentLocks = locks;
+                    if (currentLocks != null) {
+                        currentLocks.close();
+                    }
+                } finally {
+                    closed = true;
+                    NativeRedisBridge.closeClient(clientId);
                 }
-            } finally {
-                closed = true;
-                NativeRedisBridge.closeClient(clientId);
             }
         }
     }

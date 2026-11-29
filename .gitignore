@@ -19,3 +19,10 @@ target/
 # Hosted compatibility artifacts
 /compatibility-evidence/
 /compatibility-dependency/
+
+# Local workspace output and maintainer-only tools
+/.tmp/
+/artifacts/
+/benchmarks/
+/scripts/*
+!/scripts/verify-linux-native-compatibility.sh

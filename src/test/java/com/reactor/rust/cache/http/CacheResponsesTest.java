@@ -19,6 +19,36 @@ import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 class CacheResponsesTest {
 
     @Test
+    void ownedHitPreservesBlankValidationWithoutNormalizingUnusedErrorCodes() {
+        for (String code : new String[]{null, "", " ", "\t\n", "\u2003"}) {
+            for (boolean miss : new boolean[]{false, true}) {
+                var snapshot = CacheReadSnapshot.takeOwnership(CacheReadResult.hit(new byte[]{42}));
+                assertThrows(IllegalArgumentException.class,
+                        () -> CacheResponses.ownedJson(snapshot, miss ? code : "missing", miss ? "not_ready" : code));
+                assertThrows(IllegalStateException.class, () -> snapshot.writeTo(ByteBuffer.allocate(1), 0));
+            }
+        }
+        for (String code : new String[]{"missing", " missing ", "\u0130pek", "\u0000", "\u2003missing"}) {
+            var snapshot = CacheReadSnapshot.takeOwnership(CacheReadResult.hit(new byte[]{42}));
+            var producer = assertInstanceOf(ManagedJsonBodyProducer.class,
+                    CacheResponses.ownedJson(snapshot, code, code).getBody());
+            assertEquals(1, producer.write(ByteBuffer.allocate(1), 0));
+            assertThrows(IllegalStateException.class, () -> snapshot.writeTo(ByteBuffer.allocate(1), 0));
+        }
+    }
+
+    @Test
+    void nativeTransferKeepsSmallAndEmptyBodiesOnTheDirectCopyPath() {
+        org.junit.jupiter.api.Assertions.assertFalse(CacheResponses.nativeSnapshotEligible(0, 0));
+        org.junit.jupiter.api.Assertions.assertFalse(CacheResponses.nativeSnapshotEligible(641, 65536));
+        org.junit.jupiter.api.Assertions.assertFalse(CacheResponses.nativeSnapshotEligible(15458, 65536));
+        org.junit.jupiter.api.Assertions.assertFalse(CacheResponses.nativeSnapshotEligible(65535, 65536));
+        org.junit.jupiter.api.Assertions.assertTrue(CacheResponses.nativeSnapshotEligible(65536, 65536));
+        org.junit.jupiter.api.Assertions.assertTrue(CacheResponses.nativeSnapshotEligible(131072, 65536));
+        org.junit.jupiter.api.Assertions.assertTrue(CacheResponses.nativeSnapshotEligible(1, 0));
+    }
+
+    @Test
     void replySelectsTheErrorPolicyWithoutCopyingHitBodies() {
         byte[] body = "{}".getBytes(StandardCharsets.UTF_8);
         for (boolean common : new boolean[]{false, true}) {

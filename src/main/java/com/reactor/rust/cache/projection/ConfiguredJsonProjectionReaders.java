@@ -3,6 +3,7 @@ package com.reactor.rust.cache.projection;
 import com.reactor.rust.cache.api.CacheReadResult;
 import com.reactor.rust.cache.api.CacheReadSnapshot;
 import com.reactor.rust.cache.api.CacheReadValue;
+import com.reactor.rust.cache.api.DeferredCacheRead;
 import com.reactor.rust.cache.core.RustCache;
 import com.reactor.rust.cache.versioned.L1VersionedJsonCacheReader;
 import com.reactor.rust.cache.versioned.VersionedJsonCacheReader;
@@ -11,6 +12,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.function.Supplier;
+import java.util.concurrent.CompletableFuture;
 
 /** Opt-in registry: selects Redis-only or bounded L1 once, during startup. */
 public final class ConfiguredJsonProjectionReaders implements AutoCloseable {
@@ -18,6 +20,9 @@ public final class ConfiguredJsonProjectionReaders implements AutoCloseable {
         CacheReadResult getById(long id);
         CacheReadResult getIndex(String name, String value);
         CacheReadResult getMeta();
+        CompletableFuture<CacheReadResult> getByIdAsync(long id);
+        CompletableFuture<CacheReadResult> getIndexAsync(String name, String value);
+        CompletableFuture<CacheReadResult> getMetaAsync();
         default CacheReadValue readById(long id) { return getById(id); }
         default CacheReadValue readIndex(String name, String value) { return getIndex(name, value); }
         default CacheReadValue readMeta() { return getMeta(); }
@@ -35,6 +40,9 @@ public final class ConfiguredJsonProjectionReaders implements AutoCloseable {
         public CacheReadResult getById(long id) { return reader.getById(id); }
         public CacheReadResult getIndex(String name, String value) { return reader.getIndex(name, value); }
         public CacheReadResult getMeta() { return reader.getMeta(); }
+        public CompletableFuture<CacheReadResult> getByIdAsync(long id) { return reader.getByIdAsync(id); }
+        public CompletableFuture<CacheReadResult> getIndexAsync(String name, String value) { return reader.getIndexAsync(name, value); }
+        public CompletableFuture<CacheReadResult> getMetaAsync() { return reader.getMetaAsync(); }
     }
 
     private record Local(L1VersionedJsonCacheReader reader) implements Reader {
@@ -44,6 +52,9 @@ public final class ConfiguredJsonProjectionReaders implements AutoCloseable {
         public CacheReadResult getById(long id) { return reader.getById(id); }
         public CacheReadResult getIndex(String name, String value) { return reader.getIndex(name, value); }
         public CacheReadResult getMeta() { return reader.getMeta(); }
+        public CompletableFuture<CacheReadResult> getByIdAsync(long id) { return reader.getByIdAsync(id); }
+        public CompletableFuture<CacheReadResult> getIndexAsync(String name, String value) { return reader.getIndexAsync(name, value); }
+        public CompletableFuture<CacheReadResult> getMetaAsync() { return reader.getMetaAsync(); }
         public void close() { reader.close(); }
         public long hits() { return reader.l1Hits(); }
         public long misses() { return reader.l1Misses(); }
@@ -64,6 +75,9 @@ public final class ConfiguredJsonProjectionReaders implements AutoCloseable {
         public CacheReadResult getById(long id) { return CacheReadResult.cacheNotReady(); }
         public CacheReadResult getIndex(String name, String value) { return CacheReadResult.cacheNotReady(); }
         public CacheReadResult getMeta() { return CacheReadResult.cacheNotReady(); }
+        public CompletableFuture<CacheReadResult> getByIdAsync(long id) { return CompletableFuture.completedFuture(CacheReadResult.cacheNotReady()); }
+        public CompletableFuture<CacheReadResult> getIndexAsync(String name, String value) { return getByIdAsync(0); }
+        public CompletableFuture<CacheReadResult> getMetaAsync() { return getByIdAsync(0); }
     };
 
     private final Map<String, Reader> readers;
@@ -123,23 +137,66 @@ public final class ConfiguredJsonProjectionReaders implements AutoCloseable {
 
     public static final class BoundProjection {
         private final Reader reader;
-        private BoundProjection(Reader reader) { this.reader = reader; }
-        public CacheReadResult getById(long id) { return reader.getById(id); }
-        public CacheReadResult getMeta() { return reader.getMeta(); }
-        public CacheReadValue readById(long id) { return reader.readById(id); }
-        public CacheReadValue readMeta() { return reader.readMeta(); }
+        private final VersionedJsonCacheReader remote;
+        private BoundProjection(Reader reader) {
+            this.reader = reader;
+            this.remote = reader instanceof Remote selected ? selected.reader() : null;
+        }
+        public CacheReadResult getById(long id) {
+            return remote == null ? reader.getById(id) : remote.getById(id);
+        }
+        public CacheReadResult getMeta() {
+            return remote == null ? reader.getMeta() : remote.getMeta();
+        }
+        public CompletableFuture<CacheReadResult> getByIdAsync(long id) {
+            return remote == null ? reader.getByIdAsync(id) : remote.getByIdAsync(id);
+        }
+        public CompletableFuture<CacheReadResult> getMetaAsync() {
+            return remote == null ? reader.getMetaAsync() : remote.getMetaAsync();
+        }
+        public CacheReadValue readById(long id) {
+            return remote == null ? reader.readById(id) : remote.getById(id);
+        }
+        public CacheReadValue readMeta() {
+            return remote == null ? reader.readMeta() : remote.getMeta();
+        }
+        public DeferredCacheRead prepareById(long id) {
+            return remote == null ? DeferredCacheRead.ready(reader.readById(id)) : remote.prepareById(id);
+        }
+        public DeferredCacheRead prepareMeta() {
+            return remote == null ? DeferredCacheRead.ready(reader.readMeta()) : remote.prepareMeta();
+        }
         public CacheReadSnapshot snapshotById(long id) { return reader.snapshotById(id); }
         public CacheReadSnapshot snapshotMeta() { return reader.snapshotMeta(); }
-        public BoundIndex bind(Supplier<String> index) { return new BoundIndex(reader, requireText(index)); }
+        public BoundIndex bind(Supplier<String> index) {
+            return new BoundIndex(reader, remote, requireText(index));
+        }
     }
 
     public static final class BoundIndex {
         private final Reader reader;
         private final String name;
-        private BoundIndex(Reader reader, String name) { this.reader = reader; this.name = name; }
-        public CacheReadResult get(String value) { return reader.getIndex(name, value); }
-        public CacheReadValue read(String value) { return reader.readIndex(name, value); }
-        public CacheReadSnapshot snapshot(String value) { return reader.snapshotIndex(name, value); }
+        private final VersionedJsonCacheReader.BoundIndex index;
+        private BoundIndex(Reader reader, VersionedJsonCacheReader remote, String name) {
+            this.reader = reader;
+            this.name = name;
+            this.index = remote == null ? null : remote.bindIndex(name);
+        }
+        public CacheReadResult get(String value) {
+            return index == null ? reader.getIndex(name, value) : index.get(value);
+        }
+        public CacheReadValue read(String value) {
+            return index == null ? reader.readIndex(name, value) : index.get(value);
+        }
+        public DeferredCacheRead prepare(String value) {
+            return index == null ? DeferredCacheRead.ready(reader.readIndex(name, value)) : index.prepare(value);
+        }
+        public CompletableFuture<CacheReadResult> getAsync(String value) {
+            return index == null ? reader.getIndexAsync(name, value) : index.getAsync(value);
+        }
+        public CacheReadSnapshot snapshot(String value) {
+            return index == null ? reader.snapshotIndex(name, value) : CacheReadSnapshot.takeOwnership(index.get(value));
+        }
     }
 
     private static String requireText(Supplier<String> value) {
