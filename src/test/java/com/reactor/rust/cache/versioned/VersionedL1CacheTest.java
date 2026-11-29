@@ -220,6 +220,34 @@ class VersionedL1CacheTest {
         }
     }
 
+    @Test
+    void concurrentHotKeyReadersDoNotSufferSpuriousMisses() throws Exception {
+        try (var cache = new VersionedL1Cache(options(64, 0)); var executor = Executors.newFixedThreadPool(8)) {
+            try (var seed = cache.newLease()) { put(cache, 42L, "hot-payload", seed); }
+            long epoch = cache.epoch();
+            CountDownLatch start = new CountDownLatch(1);
+            var tasks = new ArrayList<java.util.concurrent.Future<?>>();
+            for (int t = 0; t < 8; t++) {
+                tasks.add(executor.submit(() -> {
+                    try (var lease = cache.newLease()) {
+                        start.await();
+                        for (int i = 0; i < 10_000; i++) {
+                            assertTrue(cache.borrow(42L, epoch, 1000, "v", HIT, lease));
+                            assertEquals('h', lease.get(0));
+                            lease.close();
+                        }
+                    }
+                    return null;
+                }));
+            }
+            start.countDown();
+            for (var task : tasks) task.get(30, TimeUnit.SECONDS);
+            assertEquals(80_000L, cache.hitCount());
+            assertEquals(0L, cache.missCount());
+            assertEquals(0L, cache.activeBorrows());
+        }
+    }
+
     private static void put(VersionedL1Cache cache, long key, String value, VersionedL1Cache.Lease target) {
         assertTrue(cache.storeAndBorrow(key, null, cache.epoch(), 1000, bytes(value), "v", HIT, target));
     }

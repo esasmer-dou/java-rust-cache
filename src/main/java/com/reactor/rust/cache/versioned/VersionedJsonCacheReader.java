@@ -15,12 +15,13 @@ public final class VersionedJsonCacheReader {
     private final String namespace;
     private final String currentKey;
     private final long versionCacheMillis;
+    private final long versionCacheNanos;
     private final CacheFreshness freshness;
     private final AtomicReference<Version> cached = new AtomicReference<>(emptyVersion());
     private final AtomicReference<Refresh> refresh = new AtomicReference<>();
     private volatile int deferredPlan;
     private record Version(String prefix, String idPrefix, String metaKey,
-                           long untilMillis, long freshUntilMillis) {}
+                           long observedNanos, long freshUntilMillis) {}
     private record Refresh(Version observed, CompletableFuture<Version> future) {}
 
     private static Version emptyVersion() { return new Version(null, null, null, 0, 0); }
@@ -54,6 +55,8 @@ public final class VersionedJsonCacheReader {
         this.namespace = namespace;
         this.currentKey = VersionedJsonKeys.currentKey(namespace);
         this.versionCacheMillis = VersionedJsonKeys.requireVersionCacheMillis(versionCacheMillis);
+        this.versionCacheNanos = this.versionCacheMillis == 0 ? 0L
+                : (this.versionCacheMillis > Long.MAX_VALUE / 1_000_000L ? Long.MAX_VALUE : this.versionCacheMillis * 1_000_000L);
         this.freshness = freshness;
     }
 
@@ -63,7 +66,7 @@ public final class VersionedJsonCacheReader {
             return CacheReadResult.cacheNotReady();
         }
         if (stale(version) && !freshness.serveStale()) return CacheReadResult.stale();
-        byte[] bytes = cache.getBytes(version.idPrefix() + id);
+        byte[] bytes = cache.getBytes(version.idPrefix().concat(Long.toString(id)));
         return result(bytes, version);
     }
 
@@ -110,7 +113,7 @@ public final class VersionedJsonCacheReader {
     private CompletableFuture<CacheReadResult> readIndexAsync(Version version, String name, String value) {
         if (version == null) return CompletableFuture.completedFuture(CacheReadResult.cacheNotReady());
         if (stale(version) && !freshness.serveStale()) return CompletableFuture.completedFuture(CacheReadResult.stale());
-        return readAsync(version, indexKey(version, name, value));
+        return readAsyncChecked(version, indexKey(version, name, value));
     }
 
     public CompletableFuture<CacheReadResult> getMetaAsync() {
@@ -125,6 +128,10 @@ public final class VersionedJsonCacheReader {
 
     private CompletableFuture<CacheReadResult> readAsync(Version version, String key) {
         if (stale(version) && !freshness.serveStale()) return CompletableFuture.completedFuture(CacheReadResult.stale());
+        return readAsyncChecked(version, key);
+    }
+
+    private CompletableFuture<CacheReadResult> readAsyncChecked(Version version, String key) {
         return cache.getBytesAsync(key).thenApply(bytes -> result(bytes, version));
     }
 
@@ -193,7 +200,7 @@ public final class VersionedJsonCacheReader {
         private CompletableFuture<CacheReadResult> readAsync(Version version, String value) {
             if (version == null) return CompletableFuture.completedFuture(CacheReadResult.cacheNotReady());
             if (reader.stale(version) && !reader.freshness.serveStale()) return CompletableFuture.completedFuture(CacheReadResult.stale());
-            return reader.readAsync(version, key(version, value));
+            return reader.readAsyncChecked(version, key(version, value));
         }
 
         private String key(Version version, String value) {
@@ -233,21 +240,29 @@ public final class VersionedJsonCacheReader {
         return freshness.maxAgeMillis() != 0 && System.currentTimeMillis() > version.freshUntilMillis();
     }
 
+    private boolean isCacheValid(Version version, long nowNanos) {
+        if (version.prefix() == null || versionCacheNanos == 0) return false;
+        if (versionCacheNanos == Long.MAX_VALUE) return true;
+        long elapsed = nowNanos - version.observedNanos();
+        return elapsed >= 0 && elapsed < versionCacheNanos;
+    }
+
     private Version currentVersion() {
         Version version = cachedVersion();
-        return version == null ? refreshVersion(System.currentTimeMillis()) : version;
+        return version == null ? refreshVersion() : version;
     }
 
     private Version cachedVersion() {
+        if (versionCacheNanos == 0) return null;
         Version version = cached.get();
-        return version.prefix() != null && System.currentTimeMillis() < version.untilMillis() ? version : null;
+        return isCacheValid(version, System.nanoTime()) ? version : null;
     }
 
     private CompletableFuture<Version> currentVersionAsync() {
-        if (versionCacheMillis == 0) return loadVersionAsync();
+        if (versionCacheNanos == 0) return loadVersionAsync();
         for (;;) {
             Version observed = cached.get();
-            if (observed.prefix() != null && System.currentTimeMillis() < observed.untilMillis()) {
+            if (isCacheValid(observed, System.nanoTime())) {
                 return CompletableFuture.completedFuture(observed);
             }
             Refresh active = refresh.get();
@@ -268,36 +283,36 @@ public final class VersionedJsonCacheReader {
     private CompletableFuture<Version> loadVersionAsync() {
         try {
             return cache.getBytesAsync(currentKey).thenApply(bytes -> version(
-                    bytes == null ? null : new String(bytes, StandardCharsets.UTF_8), System.currentTimeMillis()));
+                    bytes == null ? null : new String(bytes, StandardCharsets.UTF_8)));
         } catch (RuntimeException error) {
             return CompletableFuture.failedFuture(error);
         }
     }
 
-    private Version refreshVersion(long now) {
-        return versionCacheMillis == 0 ? loadVersion(now) : refreshCachedVersion();
+    private Version refreshVersion() {
+        return versionCacheNanos == 0 ? loadVersion() : refreshCachedVersion();
     }
 
     // Only an expired version takes this lock; data reads never hold it.
     private synchronized Version refreshCachedVersion() {
-        long now = System.currentTimeMillis();
         Version version = cached.get();
-        if (version.prefix() != null && now < version.untilMillis()) return version;
-        version = loadVersion(now);
+        if (isCacheValid(version, System.nanoTime())) return version;
+        version = loadVersion();
         cached.set(version == null ? emptyVersion() : version);
         return version;
     }
 
-    private Version loadVersion(long now) {
-        return version(cache.getString(currentKey), now);
+    private Version loadVersion() {
+        return version(cache.getString(currentKey));
     }
 
-    private Version version(String encoded, long now) {
+    private Version version(String encoded) {
         String value = VersionedJsonKeys.decodeCurrentVersion(encoded);
         if (value == null) return null;
-        long freshUntil = freshness.freshUntilMillis(value, now);
-        long until = now > Long.MAX_VALUE - versionCacheMillis ? Long.MAX_VALUE : now + versionCacheMillis;
+        long nowNanos = System.nanoTime();
+        long freshUntil = freshness.maxAgeMillis() == 0 ? Long.MAX_VALUE
+                : freshness.freshUntilMillis(value, System.currentTimeMillis());
         String prefix = namespace + ":v:" + value;
-        return new Version(prefix, prefix + ":id:", prefix + ":meta", until, freshUntil);
+        return new Version(prefix, prefix + ":id:", prefix + ":meta", nowNanos, freshUntil);
     }
 }

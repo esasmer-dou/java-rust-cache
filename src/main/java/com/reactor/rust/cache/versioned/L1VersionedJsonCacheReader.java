@@ -57,9 +57,7 @@ public final class L1VersionedJsonCacheReader implements AutoCloseable {
     public void getIndex(String indexName, String indexValue, VersionedL1Cache.Lease target) {
         String name = VersionedJsonKeys.sanitize(indexName);
         String value = VersionedJsonKeys.sanitize(indexValue);
-        int hash = 31 * name.hashCode() + ':';
-        for (int i = 0; i < value.length(); i++) hash = 31 * hash + value.charAt(i);
-        read(hash, name, value, "idx:", Objects.requireNonNull(target, "target"), false);
+        read(indexHash(name, value), name, value, "idx:", Objects.requireNonNull(target, "target"), false);
     }
 
     public void getMeta(VersionedL1Cache.Lease target) {
@@ -73,9 +71,7 @@ public final class L1VersionedJsonCacheReader implements AutoCloseable {
     public CacheReadResult getIndex(String indexName, String value) {
         String name = VersionedJsonKeys.sanitize(indexName);
         String sanitizedValue = VersionedJsonKeys.sanitize(value);
-        int hash = 31 * name.hashCode() + ':';
-        for (int i = 0; i < sanitizedValue.length(); i++) hash = 31 * hash + sanitizedValue.charAt(i);
-        return (CacheReadResult) read(hash, name, sanitizedValue, "idx:", null, false);
+        return (CacheReadResult) read(indexHash(name, sanitizedValue), name, sanitizedValue, "idx:", null, false);
     }
     public CacheReadResult getMeta() { return (CacheReadResult) read("meta".hashCode(), "meta", null, "", null, false); }
 
@@ -86,9 +82,7 @@ public final class L1VersionedJsonCacheReader implements AutoCloseable {
     public CacheReadSnapshot snapshotIndex(String indexName, String value) {
         String name = VersionedJsonKeys.sanitize(indexName);
         String sanitized = VersionedJsonKeys.sanitize(value);
-        int hash = 31 * name.hashCode() + ':';
-        for (int i = 0; i < sanitized.length(); i++) hash = 31 * hash + sanitized.charAt(i);
-        return (CacheReadSnapshot) read(hash, name, sanitized, "idx:", null, true);
+        return (CacheReadSnapshot) read(indexHash(name, sanitized), name, sanitized, "idx:", null, true);
     }
     public CacheReadSnapshot snapshotMeta() {
         return (CacheReadSnapshot) read("meta".hashCode(), "meta", null, "", null, true);
@@ -101,13 +95,17 @@ public final class L1VersionedJsonCacheReader implements AutoCloseable {
     public CompletableFuture<CacheReadResult> getIndexAsync(String indexName, String value) {
         String name = VersionedJsonKeys.sanitize(indexName);
         String sanitized = VersionedJsonKeys.sanitize(value);
-        int hash = 31 * name.hashCode() + ':';
-        for (int i = 0; i < sanitized.length(); i++) hash = 31 * hash + sanitized.charAt(i);
-        return readAsync(hash, name, sanitized, "idx:");
+        return readAsync(indexHash(name, sanitized), name, sanitized, "idx:");
     }
 
     public CompletableFuture<CacheReadResult> getMetaAsync() {
         return readAsync("meta".hashCode(), "meta", null, "");
+    }
+
+    private static int indexHash(String name, String value) {
+        int hash = 31 * name.hashCode() + ':';
+        for (int i = 0; i < value.length(); i++) hash = 31 * hash + value.charAt(i);
+        return hash;
     }
 
     private CompletableFuture<CacheReadResult> readAsync(long key, String text, String tail, String suffix) {
@@ -116,19 +114,19 @@ public final class L1VersionedJsonCacheReader implements AutoCloseable {
         long now = clock.millis();
         if (observed.value() != null && observed.epoch() == l1.epoch()
                 && now >= observed.observedAt() && now < observed.until()) {
-            return readAsync(observed, key, text, tail, suffix);
+            return readAsync(observed, now, key, text, tail, suffix);
         }
         VersionedRedisSource remote = source;
         if (remote == null) return CompletableFuture.failedFuture(new IllegalStateException("L1 reader is closed"));
         return remote.getStringAsync(versionKey).thenApply(encoded -> observeVersion(observed, encoded.orElse(null)))
-                .thenCompose(current -> readAsync(current, key, text, tail, suffix));
+                .thenCompose(current -> readAsync(current, clock.millis(), key, text, tail, suffix));
     }
 
-    private CompletableFuture<CacheReadResult> readAsync(Version observed, long key, String text, String tail, String suffix) {
+    private CompletableFuture<CacheReadResult> readAsync(Version observed, long now, long key, String text, String tail, String suffix) {
         if (observed.value() == null) return CompletableFuture.completedFuture(CacheReadResult.cacheNotReady());
-        long now = clock.millis();
-        if (stale(observed, now) && !freshness.serveStale()) return CompletableFuture.completedFuture(CacheReadResult.stale());
-        CacheReadResult.Status status = stale(observed, now) ? CacheReadResult.Status.STALE_HIT : CacheReadResult.Status.HIT;
+        boolean expiredNow = stale(observed, now);
+        if (expiredNow && !freshness.serveStale()) return CompletableFuture.completedFuture(CacheReadResult.stale());
+        CacheReadResult.Status status = expiredNow ? CacheReadResult.Status.STALE_HIT : CacheReadResult.Status.HIT;
         boolean admissible = text == null || (long) text.length() + (tail == null ? 0 : 1L + tail.length()) <= options().maxKeyChars();
         if (admissible) {
             CacheReadResult hit = l1.copy(key, text, tail, observed.epoch(), now, status);
@@ -170,11 +168,20 @@ public final class L1VersionedJsonCacheReader implements AutoCloseable {
     private Object read(long key, String text, String tail, String suffix, VersionedL1Cache.Lease target,
                         boolean snapshot) {
         if (target != null) target.requireDetached();
-        Version observed = currentVersion();
+        long now = clock.millis();
+        Version previous = version.get();
+        if (previous == CLOSED) throw new IllegalStateException("L1 reader is closed");
+        Version observed;
+        if (previous.value() != null && previous.epoch() == l1.epoch()
+                && now >= previous.observedAt() && now < previous.until()) {
+            observed = previous;
+        } else {
+            observed = pollVersion(previous);
+            now = clock.millis();
+        }
         if (observed == null || observed.value() == null) {
             return deliver(null, CacheReadResult.Status.CACHE_NOT_READY, null, target, snapshot);
         }
-        long now = clock.millis();
         boolean stale = stale(observed, now);
         if (stale && !freshness.serveStale()) {
             return deliver(observed.value(), CacheReadResult.Status.STALE, null, target, snapshot);
@@ -236,12 +243,7 @@ public final class L1VersionedJsonCacheReader implements AutoCloseable {
         return epoch == Long.MAX_VALUE ? epoch : epoch + 1;
     }
 
-    private Version currentVersion() {
-        long now = clock.millis();
-        Version previous = version.get();
-        if (previous == CLOSED) throw new IllegalStateException("L1 reader is closed");
-        if (previous.value() != null && previous.epoch() == l1.epoch()
-                && now >= previous.observedAt() && now < previous.until()) return previous;
+    private Version pollVersion(Version previous) {
         VersionedRedisSource remote = source;
         if (remote == null) throw new IllegalStateException("L1 reader is closed");
         String encoded = remote.getString(versionKey).orElse(null);
