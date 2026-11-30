@@ -2,8 +2,8 @@
 
 [English](README.md) | [Türkçe](README.tr.md)
 
-[![Sürüm](https://img.shields.io/badge/release-0.10.0-blue.svg)](https://github.com/esasmer-dou/java-rust-cache/releases/tag/v0.10.0)
-[![REST Hattı](https://img.shields.io/badge/rust--java--rest-4.10.1-green.svg)](https://github.com/esasmer-dou/rust-java-rest/releases/tag/v4.10.1)
+[![Sürüm](https://img.shields.io/badge/release-0.11.0-blue.svg)](https://github.com/esasmer-dou/java-rust-cache/releases/tag/v0.11.0)
+[![REST Hattı](https://img.shields.io/badge/rust--java--rest-4.11.0-green.svg)](https://github.com/esasmer-dou/rust-java-rest/releases/tag/v4.11.0)
 [![Java](https://img.shields.io/badge/Java-21-orange.svg)](https://adoptium.net/)
 
 **Rust native I/O katmanı üzerine kurulu, reflection kullanmayan minimalist Java 21 Redis istemcisi.**
@@ -26,7 +26,7 @@ Jedis, Lettuce, Spring Data Redis veya Netty bağımlılığı yoktur. Önbellek
 
 ### 1. Maven Bağımlılığını Ekleyin
 
-`rust-java-platform-parent` (`4.10.1`) ile önerilen kurulum:
+`rust-java-platform-parent` (`4.11.0`) ile önerilen kurulum:
 
 ```xml
 <!-- Yalnızca hazır JSON okuyan REST API için -->
@@ -48,7 +48,7 @@ Veya doğrudan kütüphaneyi ekleyin:
 <dependency>
   <groupId>com.reactor</groupId>
   <artifactId>java-rust-cache</artifactId>
-  <version>0.10.0</version>
+  <version>0.11.0</version>
 </dependency>
 ```
 
@@ -172,5 +172,5 @@ env:
 ## Dokümantasyon ve Örnekler
 
 - [Sürümlü L1 Rehberi](docs/versioned-l1.tr.md) · [Operasyon Rehberi](docs/functional-operations.tr.md) · [Native Uyumluluk](docs/native-availability.tr.md)
-- [Sürüm Notları (v0.10.0)](docs/RELEASE_NOTES_v0.10.0.tr.md) · [Değişiklik Kaydı](CHANGELOG.tr.md)
+- [Sürüm Notları (v0.11.0)](docs/RELEASE_NOTES_v0.11.0.tr.md) · [Değişiklik Kaydı](CHANGELOG.tr.md)
 - **Çalışır Örnekler:** [rest-sample-cache-reader](https://github.com/esasmer-dou/rest-sample-cache-reader) · [rest-sample-cache-writer](https://github.com/esasmer-dou/rest-sample-cache-writer)

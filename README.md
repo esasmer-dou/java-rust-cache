@@ -2,8 +2,8 @@
 
 [English](README.md) | [Türkçe](README.tr.md)
 
-[![Release](https://img.shields.io/badge/release-0.10.0-blue.svg)](https://github.com/esasmer-dou/java-rust-cache/releases/tag/v0.10.0)
-[![REST Line](https://img.shields.io/badge/rust--java--rest-4.10.1-green.svg)](https://github.com/esasmer-dou/rust-java-rest/releases/tag/v4.10.1)
+[![Release](https://img.shields.io/badge/release-0.11.0-blue.svg)](https://github.com/esasmer-dou/java-rust-cache/releases/tag/v0.11.0)
+[![REST Line](https://img.shields.io/badge/rust--java--rest-4.11.0-green.svg)](https://github.com/esasmer-dou/rust-java-rest/releases/tag/v4.11.0)
 [![Java](https://img.shields.io/badge/Java-21-orange.svg)](https://adoptium.net/)
 
 **A minimal, reflection-free Redis client for Java 21 powered by a Rust native I/O plane.**
@@ -26,7 +26,7 @@ No Jedis, Lettuce, Spring Data Redis, or Netty. Java owns cache policies, projec
 
 ### 1. Add Maven Dependency
 
-Recommended with `rust-java-platform-parent` (`4.10.1`):
+Recommended with `rust-java-platform-parent` (`4.11.0`):
 
 ```xml
 <!-- For a REST API that only reads prepared JSON -->
@@ -48,7 +48,7 @@ Or add the library directly:
 <dependency>
   <groupId>com.reactor</groupId>
   <artifactId>java-rust-cache</artifactId>
-  <version>0.10.0</version>
+  <version>0.11.0</version>
 </dependency>
 ```
 
@@ -172,5 +172,5 @@ env:
 ## Documentation & Samples
 
 - [Versioned L1 Cache Guide](docs/versioned-l1.md) · [Operations Guide](docs/functional-operations.md) · [Native Availability](docs/native-availability.md)
-- [Release Notes (v0.10.0)](docs/RELEASE_NOTES_v0.10.0.md) · [Changelog](CHANGELOG.md)
+- [Release Notes (v0.11.0)](docs/RELEASE_NOTES_v0.11.0.md) · [Changelog](CHANGELOG.md)
 - **Live Samples:** [rest-sample-cache-reader](https://github.com/esasmer-dou/rest-sample-cache-reader) · [rest-sample-cache-writer](https://github.com/esasmer-dou/rest-sample-cache-writer)
