@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.11.0] - 2026-11-29
+
+- Lock-free `VersionedL1Cache` hit path (`O-05`) and zero-allocation `L1VersionedJsonCacheReader` / `VersionedJsonCacheReader` lookup path (`O-11`), removing OpenJ9 `LongAdder` / `Striped64` JIT spikes (`faz3-cache-c16`: RPS +14.93% / median +12.31%, CPU/req -13.57%, steady RSS -1.01 MiB, lifetime peak -58.71 MiB).
+- Align with REST/platform `4.11.0`; packaged 4-platform natives synchronized from `rust-spring` `38dbc92`. Redis ABI `6` unchanged.
+- [Upgrade notes](docs/RELEASE_NOTES_v0.11.0.md).
+
 ## [0.10.0] - 2026-11-29
 
 - Native snapshot transfer for L1-backed HTTP replies of at least 64 KiB is on by default

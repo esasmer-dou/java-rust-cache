@@ -1,5 +1,11 @@
 # Değişiklikler
 
+## [0.11.0] - 2026-11-29
+
+- Kilitsiz `VersionedL1Cache` isabet yolu (`O-05`) ve sıfır-tahsis `L1VersionedJsonCacheReader` / `VersionedJsonCacheReader` okuma yolu (`O-11`) ile OpenJ9 `LongAdder` / `Striped64` JIT sıçramaları kaldırıldı (`faz3-cache-c16`: RPS +%14,93 / medyan +%12,31, CPU/istek -%13,57, steady RSS -1,01 MiB, yaşam boyu tepe -58,71 MiB).
+- REST/platform `4.11.0` ile hizalandı; paketli 4 platform native ikilisi `rust-spring` `38dbc92` kaynağından senkronize edildi. Redis ABI `6` değişmedi.
+- [Geçiş notları](docs/RELEASE_NOTES_v0.11.0.tr.md).
+
 ## [0.10.0] - 2026-11-29
 
 - 64 KiB ve üzeri L1 tabanlı HTTP yanıtlarında native snapshot devri varsayılan açık
