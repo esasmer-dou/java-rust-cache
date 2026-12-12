@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.12.0] - 2026-12-12
+
+- Align with REST/platform `4.12.0` (`N-04` REST JIT/JSON improvements and `N-01` binary request envelope).
+- Packaged 4-platform native binaries synchronized from `rust-spring` `7e37900` (`N-05`, `N-03`, `N-01`; GLIBC `2.17` floor, SHA-256 provenance verified). Redis ABI `6` unchanged.
+- [Upgrade notes](docs/RELEASE_NOTES_v0.12.0.md).
+
 ## [0.11.0] - 2026-11-29
 
 - Lock-free `VersionedL1Cache` hit path (`O-05`) and zero-allocation `L1VersionedJsonCacheReader` / `VersionedJsonCacheReader` lookup path (`O-11`), removing OpenJ9 `LongAdder` / `Striped64` JIT spikes (`faz3-cache-c16`: RPS +14.93% / median +12.31%, CPU/req -13.57%, steady RSS -1.01 MiB, lifetime peak -58.71 MiB).
