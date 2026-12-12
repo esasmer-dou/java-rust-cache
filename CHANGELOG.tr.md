@@ -1,5 +1,11 @@
 # Değişiklikler
 
+## [0.12.0] - 2026-12-12
+
+- REST/platform `4.12.0` ile hizalandı (`N-04` REST JIT/JSON iyileştirmeleri ve `N-01` binary request envelope dahil).
+- Paketli 4-platform native ikililer `rust-spring` `7e37900` kaynağından senkronize edildi (`N-05`, `N-03`, `N-01`; GLIBC `2.17` alt sınırı, SHA-256 provenance doğrulamalı). Redis ABI `6` değişmedi.
+- [Geçiş notları](docs/RELEASE_NOTES_v0.12.0.tr.md).
+
 ## [0.11.0] - 2026-11-29
 
 - Kilitsiz `VersionedL1Cache` isabet yolu (`O-05`) ve sıfır-tahsis `L1VersionedJsonCacheReader` / `VersionedJsonCacheReader` okuma yolu (`O-11`) ile OpenJ9 `LongAdder` / `Striped64` JIT sıçramaları kaldırıldı (`faz3-cache-c16`: RPS +%14,93 / medyan +%12,31, CPU/istek -%13,57, steady RSS -1,01 MiB, yaşam boyu tepe -58,71 MiB).
