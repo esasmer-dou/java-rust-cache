@@ -1,5 +1,11 @@
 # Değişiklikler
 
+## [0.13.0] - 2026-12-12
+
+- Beklemesiz `VersionedL1Cache` pinleri, önbellek-satırı hizalı durum/şerit sayaçları, önbellekli native ABI kontrolü ve kilitsiz bekleyen async slotları eklendi (`M-05`; `m05-cache-http-c8`: RPS +%20,61 PASS, p90 -%18,32, CPU/istek -%16,89, ölçüm tepesi -13,14 MiB, OpenJ9 JIT -157,6 KB / -%12,3).
+- REST/platform `4.13.0` ile hizalandı; paketli 4-platform native ikililer `rust-spring` `d72c2ae` (`Native Build #49013996494`, `M-05`/`M-01`/`M-03`; GLIBC `2.17` alt sınırı, SHA-256 provenance doğrulamalı) kaynağından senkronize edildi. Redis ABI `6` değişmedi (`K-001`).
+- [Geçiş notları](docs/RELEASE_NOTES_v0.13.0.tr.md).
+
 ## [0.12.0] - 2026-12-12
 
 - REST/platform `4.12.0` ile hizalandı (`N-04` REST JIT/JSON iyileştirmeleri ve `N-01` binary request envelope dahil).

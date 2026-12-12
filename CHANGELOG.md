@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.13.0] - 2026-12-12
+
+- Wait-free `VersionedL1Cache` pins, cache-line padded state/stripes, cached native ABI version probe, and lock-free pending async completion slots (`M-05`; `m05-cache-http-c8`: RPS +20.61% PASS, p90 -18.32%, CPU/req -16.89%, measure peak -13.14 MiB, OpenJ9 JIT -157.6 KB / -12.3%).
+- Align with REST/platform `4.13.0`; packaged 4-platform native binaries synchronized from `rust-spring` `d72c2ae` (`Native Build #49013996494`, `M-05`/`M-01`/`M-03`; GLIBC `2.17` floor, SHA-256 provenance verified). Redis ABI `6` unchanged (`K-001`).
+- [Upgrade notes](docs/RELEASE_NOTES_v0.13.0.md).
+
 ## [0.12.0] - 2026-12-12
 
 - Align with REST/platform `4.12.0` (`N-04` REST JIT/JSON improvements and `N-01` binary request envelope).
