@@ -4,14 +4,21 @@ import com.reactor.rust.cache.api.CacheReadLease;
 import com.reactor.rust.cache.api.CacheReadResult;
 import com.reactor.rust.cache.api.CacheReadSnapshot;
 import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.util.Objects;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicLongArray;
 
-/** Fixed two-way off-heap storage. CAS pins exclude writers; no TLS, locks, native calls or raw buffer escape. */
+/** Fixed two-way off-heap storage. Wait-free reader pins exclude writers; no TLS, locks, native calls or raw buffer escape. */
 public final class VersionedL1Cache implements AutoCloseable {
-    private static final long WRITING = -1;
+    // High bit marks an exclusive writer; readers use wait-free getAndIncrement and unwind on < 0.
+    private static final long WRITING = Long.MIN_VALUE;
     private static final long EXHAUSTED = Long.MAX_VALUE;
+    // Pad each slot state and hit stripe to its own 64-byte cache line (8 longs).
+    private static final int LINE_SHIFT = 3;
+    private static final int LINE_LONGS = 1 << LINE_SHIFT;
+    private static final int HIT_STRIPE_COUNT = 8;
+    private static final int HIT_STRIPE_MASK = HIT_STRIPE_COUNT - 1;
 
     /** maxBytes includes the direct slab and a conservative fixed Java metadata allowance. */
     public record Options(int maxEntries, int maxEntryBytes, int maxKeyChars, long maxAgeMillis, long maxBytes) {
@@ -49,13 +56,14 @@ public final class VersionedL1Cache implements AutoCloseable {
     private final int maxEntryBytes;
     private final int maxKeyChars;
     private final long maxAgeMillis;
+    private final int slotCount;
     private final AtomicLongArray states;
     private final long[] epochs, keys, inserted;
     private final int[] lengths, keyLengths;
     private final boolean[] stale;
     private final PaddedAtomicLong epoch;
     private final PaddedAtomicLong replacement = new PaddedAtomicLong();
-    private final PaddedAtomicLong hits = new PaddedAtomicLong();
+    private final AtomicLongArray hitStripes = new AtomicLongArray(HIT_STRIPE_COUNT << LINE_SHIFT);
     private final PaddedAtomicLong misses = new PaddedAtomicLong();
     private volatile ByteBuffer slab;
 
@@ -65,28 +73,44 @@ public final class VersionedL1Cache implements AutoCloseable {
         this.options = Objects.requireNonNull(options, "options");
         if (initialEpoch < 1) throw new IllegalArgumentException("Invalid epoch");
         int count = options.maxEntries();
+        this.slotCount = count;
         this.maxEntryBytes = options.maxEntryBytes();
         this.maxKeyChars = options.maxKeyChars();
         this.maxAgeMillis = options.maxAgeMillis();
         this.setMask = (count >>> 1) - 1;
         this.keyBytes = maxKeyChars << 1;
         this.slotStride = maxEntryBytes + keyBytes;
-        states = new AtomicLongArray(count);
+        states = new AtomicLongArray(count << LINE_SHIFT);
         epochs = new long[count]; keys = new long[count]; inserted = new long[count];
         lengths = new int[count]; keyLengths = new int[count];
         stale = new boolean[count];
         epoch = new PaddedAtomicLong(initialEpoch);
-        slab = ByteBuffer.allocateDirect(Math.toIntExact(options.slabBytes()));
+        slab = ByteBuffer.allocateDirect(Math.toIntExact(options.slabBytes())).order(ByteOrder.nativeOrder());
+    }
+
+    private static int stateIndex(int slot) { return slot << LINE_SHIFT; }
+
+    private void recordHit() {
+        hitStripes.getAndIncrement((((int) Thread.currentThread().threadId()) & HIT_STRIPE_MASK) << LINE_SHIFT);
     }
 
     public Options options() { return options; }
     public long epoch() { return epoch.get(); }
-    public long hitCount() { return hits.get(); }
+    public long hitCount() {
+        long total = 0;
+        for (int i = 0; i < HIT_STRIPE_COUNT; i++) {
+            total += hitStripes.get(i << LINE_SHIFT);
+        }
+        return total;
+    }
     public long missCount() { return misses.get(); }
     /** Diagnostic-only bounded scan; no extra counters are updated on the read path. */
     public long activeBorrows() {
         long total = 0;
-        for (int i = 0; i < states.length(); i++) { long pins = states.get(i); if (pins > 0) total += pins; }
+        for (int i = 0; i < slotCount; i++) {
+            long pins = states.get(stateIndex(i));
+            if (pins > 0) total += pins;
+        }
         return total;
     }
     public boolean isClosed() { return slab == null; }
@@ -141,7 +165,7 @@ public final class VersionedL1Cache implements AutoCloseable {
             memory.get(payloadOffset(slot), bytes, 0, bytes.length);
             return stale[slot] || status == CacheReadResult.Status.STALE_HIT
                     ? CacheReadResult.staleHit(bytes) : CacheReadResult.hit(bytes);
-        } finally { states.decrementAndGet(slot); }
+        } finally { states.decrementAndGet(stateIndex(slot)); }
     }
 
     CacheReadSnapshot snapshot(long key, String text, String tail, long expectedEpoch, long now,
@@ -153,7 +177,7 @@ public final class VersionedL1Cache implements AutoCloseable {
             return new Snapshot(this, memory, slot, payloadOffset(slot), lengths[slot], version,
                     stale[slot] ? CacheReadResult.Status.STALE_HIT : status);
         } catch (RuntimeException | Error failure) {
-            states.decrementAndGet(slot);
+            states.decrementAndGet(stateIndex(slot));
             throw failure;
         }
     }
@@ -164,12 +188,17 @@ public final class VersionedL1Cache implements AutoCloseable {
         int keyLen = keyLength(text, tail);
         int first = set(key);
         for (int slot = first; slot < first + 2; slot++) {
-            long state = states.get(slot);
-            if (state < 0 || state == Integer.MAX_VALUE) continue;
-            // Speculative lock-free pre-check after acquire read of states[slot]:
-            // avoids wasted CAS + decrement on empty slots, 2nd-way hits, and misses.
+            int idx = stateIndex(slot);
+            long state = states.get(idx);
+            if (state < 0 || state >= Integer.MAX_VALUE) continue;
+            // Speculative lock-free pre-check after acquire read of states[idx]:
+            // avoids wasted atomic op on empty slots, 2nd-way hits, and misses.
             if (epochs[slot] != expectedEpoch || keys[slot] != key || keyLengths[slot] != keyLen) continue;
-            if (!tryPin(slot, state)) continue;
+            long prev = states.getAndIncrement(idx);
+            if (prev < 0 || prev >= Integer.MAX_VALUE) {
+                states.decrementAndGet(idx);
+                continue;
+            }
             boolean keep = false;
             try {
                 if (slab == null) throw new IllegalStateException("L1 is closed");
@@ -178,20 +207,12 @@ public final class VersionedL1Cache implements AutoCloseable {
                         || !sameKey(memory, slot, text, tail, keyLen) || now < ins
                         || (maxAgeMillis != 0 && (now - ins < 0 || now - ins >= maxAgeMillis))) continue;
                 keep = true;
-                hits.incrementAndGet();
+                recordHit();
                 return slot;
-            } finally { if (!keep) states.decrementAndGet(slot); }
+            } finally { if (!keep) states.decrementAndGet(idx); }
         }
         misses.incrementAndGet();
         return -1;
-    }
-
-    private boolean tryPin(int slot, long state) {
-        for (;;) {
-            if (states.compareAndSet(slot, state, state + 1)) return true;
-            state = states.get(slot);
-            if (state < 0 || state == Integer.MAX_VALUE) return false;
-        }
     }
 
     boolean storeAndBorrow(long key, String text, long expectedEpoch, long now, byte[] value,
@@ -215,7 +236,7 @@ public final class VersionedL1Cache implements AutoCloseable {
         try {
             return new Snapshot(this, memory, slot, payloadOffset(slot), value.length, version, status);
         } catch (RuntimeException | Error failure) {
-            states.decrementAndGet(slot);
+            states.decrementAndGet(stateIndex(slot));
             throw failure;
         }
     }
@@ -236,7 +257,8 @@ public final class VersionedL1Cache implements AutoCloseable {
         int preferred = (int) (replacement.getAndIncrement() & 1);
         for (int attempt = 0; attempt < 2; attempt++) {
             int slot = first + ((preferred + attempt) & 1);
-            if (states.get(slot) != 0 || !states.compareAndSet(slot, 0, WRITING)) continue;
+            int idx = stateIndex(slot);
+            if (states.get(idx) != 0 || !states.compareAndSet(idx, 0, WRITING)) continue;
             boolean keep = false;
             try {
                 epochs[slot] = 0;
@@ -250,7 +272,11 @@ public final class VersionedL1Cache implements AutoCloseable {
                 if (target != null) target.pin(this, memory, slot, payloadOffset(slot), value.length, version, status);
                 keep = true;
                 return slot;
-            } finally { states.set(slot, keep && (target != null || keepPin) ? 1 : 0); }
+            } finally {
+                // Atomically clear the WRITING sign bit (adding Long.MIN_VALUE preserves any
+                // concurrent reader's temporary +1 before it observes < 0 and unwinds).
+                states.getAndAdd(idx, keep && (target != null || keepPin) ? (WRITING + 1L) : WRITING);
+            }
         }
         return -1;
     }
@@ -323,7 +349,7 @@ public final class VersionedL1Cache implements AutoCloseable {
         protected void release() {
             VersionedL1Cache previous = cache;
             cache = null; memory = null;
-            previous.states.decrementAndGet(slot);
+            previous.states.decrementAndGet(stateIndex(slot));
         }
     }
 
@@ -347,9 +373,9 @@ public final class VersionedL1Cache implements AutoCloseable {
             this.cache = cache; this.memory = memory; this.slot = slot; this.offset = offset; this.length = length;
             this.version = version; this.status = status; owner = Thread.currentThread();
         }
-        void result(String version, CacheReadResult.Status status, byte[] value) {
+        void result(String version, CacheReadResult.Status status, byte[] value, boolean ownedBytes) {
             requireDetached();
-            byte[] owned = value == null ? null : value.clone();
+            byte[] owned = value == null || ownedBytes ? value : value.clone();
             this.heap = owned; this.length = owned == null ? 0 : owned.length;
             this.version = version; this.status = status; owner = Thread.currentThread();
         }
@@ -398,7 +424,7 @@ public final class VersionedL1Cache implements AutoCloseable {
             int previousSlot = slot;
             cache = null; memory = null; heap = null; version = null; status = null;
             offset = 0; length = 0; owner = null;
-            if (previous != null) previous.states.decrementAndGet(previousSlot);
+            if (previous != null) previous.states.decrementAndGet(stateIndex(previousSlot));
         }
     }
 }

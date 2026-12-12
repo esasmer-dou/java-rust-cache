@@ -165,12 +165,20 @@ public final class NativeRedisBridge {
                 : Integer.toString(abiVersion);
     }
 
-    private static int nativeAbiVersionOrUnknown() {
-        try {
-            return nativeAbiVersion();
-        } catch (UnsatisfiedLinkError ignored) {
-            return 0;
+    private static final class CachedAbiVersion {
+        static final int VALUE = probe();
+
+        private static int probe() {
+            try {
+                return nativeAbiVersion();
+            } catch (UnsatisfiedLinkError ignored) {
+                return 0;
+            }
         }
+    }
+
+    private static int nativeAbiVersionOrUnknown() {
+        return CachedAbiVersion.VALUE;
     }
 
     public static byte[] get(int clientId, String key) {
