@@ -153,11 +153,11 @@ public final class L1VersionedJsonCacheReader implements AutoCloseable {
     }
 
     private static Object deliver(String version, CacheReadResult.Status status, byte[] bytes,
-                                  VersionedL1Cache.Lease target, boolean snapshot) {
-        if (target != null) { target.result(version, status, bytes); return null; }
+                                  boolean ownedBytes, VersionedL1Cache.Lease target, boolean snapshot) {
+        if (target != null) { target.result(version, status, bytes, ownedBytes); return null; }
         CacheReadResult result = switch (status) {
-            case HIT -> CacheReadResult.hit(bytes.clone());
-            case STALE_HIT -> CacheReadResult.staleHit(bytes.clone());
+            case HIT -> CacheReadResult.hit(ownedBytes ? bytes : bytes.clone());
+            case STALE_HIT -> CacheReadResult.staleHit(ownedBytes ? bytes : bytes.clone());
             case STALE -> CacheReadResult.stale();
             case MISS -> CacheReadResult.miss();
             case CACHE_NOT_READY -> CacheReadResult.cacheNotReady();
@@ -180,11 +180,11 @@ public final class L1VersionedJsonCacheReader implements AutoCloseable {
             now = clock.millis();
         }
         if (observed == null || observed.value() == null) {
-            return deliver(null, CacheReadResult.Status.CACHE_NOT_READY, null, target, snapshot);
+            return deliver(null, CacheReadResult.Status.CACHE_NOT_READY, null, true, target, snapshot);
         }
         boolean stale = stale(observed, now);
         if (stale && !freshness.serveStale()) {
-            return deliver(observed.value(), CacheReadResult.Status.STALE, null, target, snapshot);
+            return deliver(observed.value(), CacheReadResult.Status.STALE, null, true, target, snapshot);
         }
         CacheReadResult.Status status = stale ? CacheReadResult.Status.STALE_HIT : CacheReadResult.Status.HIT;
         boolean admissibleKey = text == null
@@ -198,35 +198,41 @@ public final class L1VersionedJsonCacheReader implements AutoCloseable {
                 if (hit != null) return hit;
             } else if (l1.borrow(key, text, tail, observed.epoch(), now, observed.value(), status, target)) return null;
         }
+        return readMiss(observed, key, text, tail, suffix, admissibleKey, target, snapshot);
+    }
+
+    private Object readMiss(Version observed, long key, String text, String tail, String suffix,
+                            boolean admissibleKey, VersionedL1Cache.Lease target, boolean snapshot) {
         VersionedRedisSource remote = source;
         if (remote == null) throw new IllegalStateException("L1 reader is closed");
+        boolean ownedBytes = remote.returnsOwnedBytes();
         String prefix = namespace + ":v:" + observed.value() + ':' + (text == null ? "id:" : suffix);
         String id = text == null ? Long.toString(key) : tail == null ? text : text + ':' + tail;
         CacheReadResult result = Objects.requireNonNull(remote.getVersionedJson(versionKey, prefix, id), "source result");
         if (!isCurrent(observed)) {
-            return deliver(null, CacheReadResult.Status.CACHE_NOT_READY, null, target, snapshot);
+            return deliver(null, CacheReadResult.Status.CACHE_NOT_READY, null, true, target, snapshot);
         }
-        now = clock.millis();
-        stale = stale(observed, now) || result.isStale();
+        long now = clock.millis();
+        boolean stale = stale(observed, now) || result.isStale();
         if (stale && !freshness.serveStale()) {
-            return deliver(observed.value(), CacheReadResult.Status.STALE, null, target, snapshot);
+            return deliver(observed.value(), CacheReadResult.Status.STALE, null, true, target, snapshot);
         }
-        if (!result.hit()) return deliver(observed.value(), result.status(), null, target, snapshot);
+        if (!result.hit()) return deliver(observed.value(), result.status(), null, true, target, snapshot);
         byte[] bytes = Objects.requireNonNull(result.bytes(), "source hit bytes");
-        status = stale ? CacheReadResult.Status.STALE_HIT : CacheReadResult.Status.HIT;
+        CacheReadResult.Status status = stale ? CacheReadResult.Status.STALE_HIT : CacheReadResult.Status.HIT;
         if (admissibleKey) {
             if (snapshot) {
                 CacheReadSnapshot filled = l1.storeAndSnapshot(key, text, tail, observed.epoch(), now,
                         bytes, observed.value(), status);
                 if (filled != null) return filled;
             } else if (l1.storeAndBorrow(key, text, tail, observed.epoch(), now, bytes, observed.value(), status, target)) {
-                return target == null ? deliver(observed.value(), status, bytes, null, false) : null;
+                return target == null ? deliver(observed.value(), status, bytes, ownedBytes, null, false) : null;
             }
         }
         if (!isCurrent(observed)) {
-            return deliver(null, CacheReadResult.Status.CACHE_NOT_READY, null, target, snapshot);
+            return deliver(null, CacheReadResult.Status.CACHE_NOT_READY, null, true, target, snapshot);
         }
-        return deliver(observed.value(), status, bytes, target, snapshot);
+        return deliver(observed.value(), status, bytes, ownedBytes, target, snapshot);
     }
 
     private boolean stale(Version observed, long now) {

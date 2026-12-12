@@ -17,8 +17,11 @@ interface VersionedRedisSource {
         return CompletableFuture.failedFuture(new UnsupportedOperationException("Async Redis source not configured"));
     }
 
+    default boolean returnsOwnedBytes() { return false; }
+
     static VersionedRedisSource nativeSource(RustCache cache) {
         return new VersionedRedisSource() {
+            @Override public boolean returnsOwnedBytes() { return true; }
             @Override public Optional<String> getString(String key) { return Optional.ofNullable(cache.getString(key)); }
             @Override public CacheReadResult getVersionedJson(String versionKey, String dataKeyPrefix, String id) {
                 byte[] value = cache.getBytes(dataKeyPrefix + id);
