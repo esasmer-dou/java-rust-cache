@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.14.1] - 2026-12-13
+
+- Aligned with `rust-java-rest` `4.14.1` and synchronized 4-platform native binaries from `rust-spring` `v4.14.1` (`25145a5`; GLIBC `2.17` floor, SHA-256 provenance verified), carrying periodic allocator page reclamation after Glowroot export cycles. Redis ABI `6` unchanged.
+
 ## [0.14.0] - 2026-12-13
 
 - Replaced per-request async timeout wrappers with single-allocation `PendingFuture` instances and streamlined L1 versioned reader hot paths, paired with RESP2 pipelined async Redis read lanes, 32 KiB lock-free cluster routing, and wait-free deferred version lookups (OpenJ9 21 paired A/B `c=16`: RPS +49.75% PASS, p99 -56.52% / pooled -65.10% PASS, CPU/req -33.33%, measure peak -29.60 MiB PASS, post-idle anon -0.89 MiB PASS, OpenJ9 JIT -182.4 KB / -21.4%).
