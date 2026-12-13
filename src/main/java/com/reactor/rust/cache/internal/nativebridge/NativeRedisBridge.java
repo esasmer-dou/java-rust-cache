@@ -190,22 +190,22 @@ public final class NativeRedisBridge {
             String key,
             int timeoutMs) {
         requireAsyncAbi();
-        PendingNativeCacheOperations.PendingBytes pending = PENDING.beginBytes(clientId);
+        PendingNativeCacheOperations.PendingFuture<byte[]> future = PENDING.beginFuture(clientId);
         try {
-            boolean accepted = nativeGetAsync(clientId, key, pending.callbackId());
+            boolean accepted = nativeGetAsync(clientId, key, future.callbackId);
             if (accepted) {
-                PENDING.accepted(pending.callbackId(), pending.future(), timeoutMs);
+                PENDING.accepted(future, timeoutMs);
             } else {
                 PENDING.rejected(
-                        pending.callbackId(),
-                        pending.future(),
+                        future.callbackId,
+                        future,
                         "Native Redis async read admission rejected the call"
                 );
             }
         } catch (RuntimeException | LinkageError error) {
-            PENDING.rejected(pending.callbackId(), pending.future(), error);
+            PENDING.rejected(future.callbackId, future, error);
         }
-        return pending.future();
+        return future;
     }
 
     public static CompletableFuture<NativeCacheResponseHandle> getNativeJsonAsync(
@@ -213,22 +213,22 @@ public final class NativeRedisBridge {
             String key,
             int timeoutMs) {
         requireAsyncAbi();
-        PendingNativeCacheOperations.PendingNativeJson pending = PENDING.beginNativeJson(clientId);
+        PendingNativeCacheOperations.PendingFuture<NativeCacheResponseHandle> future = PENDING.beginFuture(clientId);
         try {
-            boolean accepted = nativeGetNativeJsonAsync(clientId, key, pending.callbackId());
+            boolean accepted = nativeGetNativeJsonAsync(clientId, key, future.callbackId);
             if (accepted) {
-                PENDING.accepted(pending.callbackId(), pending.future(), timeoutMs);
+                PENDING.accepted(future, timeoutMs);
             } else {
                 PENDING.rejected(
-                        pending.callbackId(),
-                        pending.future(),
+                        future.callbackId,
+                        future,
                         "Native Redis async read admission rejected the call"
                 );
             }
         } catch (RuntimeException | LinkageError error) {
-            PENDING.rejected(pending.callbackId(), pending.future(), error);
+            PENDING.rejected(future.callbackId, future, error);
         }
-        return pending.future();
+        return future;
     }
 
     public static byte[][] mget(int clientId, String[] keys) {

@@ -303,17 +303,29 @@ public final class VersionedL1Cache implements AutoCloseable {
         if (keyLengths[slot] != expectedLength) return false;
         int offset = slotOffset(slot);
         int textLen = text.length();
-        for (int i = 0; i < textLen; i++) {
-            if (memory.getChar(offset + (i << 1)) != text.charAt(i)) return false;
-        }
+        if (!charsEqual(memory, offset, text, textLen)) return false;
         if (tail != null) {
             int tailBase = offset + (textLen << 1);
             if (memory.getChar(tailBase) != ':') return false;
-            tailBase += 2;
-            int tailLen = tail.length();
-            for (int i = 0; i < tailLen; i++) {
-                if (memory.getChar(tailBase + (i << 1)) != tail.charAt(i)) return false;
+            return charsEqual(memory, tailBase + 2, tail, tail.length());
+        }
+        return true;
+    }
+
+    private static boolean charsEqual(ByteBuffer memory, int offset, String value, int len) {
+        int i = 0;
+        int unrolled = len & ~3;
+        for (; i < unrolled; i += 4) {
+            int base = offset + (i << 1);
+            if (memory.getChar(base) != value.charAt(i)
+                    || memory.getChar(base + 2) != value.charAt(i + 1)
+                    || memory.getChar(base + 4) != value.charAt(i + 2)
+                    || memory.getChar(base + 6) != value.charAt(i + 3)) {
+                return false;
             }
+        }
+        for (; i < len; i++) {
+            if (memory.getChar(offset + (i << 1)) != value.charAt(i)) return false;
         }
         return true;
     }
