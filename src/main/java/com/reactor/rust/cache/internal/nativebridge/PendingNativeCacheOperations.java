@@ -5,7 +5,8 @@ import com.reactor.rust.cache.core.RedisCacheException;
 
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReferenceArray;
@@ -14,29 +15,46 @@ final class PendingNativeCacheOperations {
 
     private static final int SLOT_COUNT = 4096;
     private static final int SLOT_MASK = SLOT_COUNT - 1;
+    private static final long WATCHDOG_POLL_MS = 250L;
 
     private final AtomicLong callbackIds = new AtomicLong(1);
-    private final AtomicReferenceArray<Pending<?>> fastSlots = new AtomicReferenceArray<>(SLOT_COUNT);
-    private final ConcurrentHashMap<Long, Pending<?>> overflow = new ConcurrentHashMap<>();
+    private final AtomicReferenceArray<PendingFuture<?>> fastSlots = new AtomicReferenceArray<>(SLOT_COUNT);
+    private final ConcurrentHashMap<Long, PendingFuture<?>> overflow = new ConcurrentHashMap<>();
     private final AtomicInteger activeCount = new AtomicInteger();
+    private final AtomicBoolean watchdogStarted = new AtomicBoolean();
+
+    <T> PendingFuture<T> beginFuture(int clientId) {
+        long callbackId = nextCallbackId();
+        PendingFuture<T> future = new PendingFuture<>(this, callbackId, clientId);
+        putPending(future);
+        return future;
+    }
 
     PendingBytes beginBytes(int clientId) {
-        long callbackId = nextCallbackId();
-        CompletableFuture<byte[]> future = new CompletableFuture<>();
-        putPending(new Pending<>(callbackId, clientId, future));
-        return new PendingBytes(callbackId, future);
+        PendingFuture<byte[]> future = beginFuture(clientId);
+        return new PendingBytes(future.callbackId, future);
     }
 
     PendingNativeJson beginNativeJson(int clientId) {
-        long callbackId = nextCallbackId();
-        CompletableFuture<NativeCacheResponseHandle> future = new CompletableFuture<>();
-        putPending(new Pending<>(callbackId, clientId, future));
-        return new PendingNativeJson(callbackId, future);
+        PendingFuture<NativeCacheResponseHandle> future = beginFuture(clientId);
+        return new PendingNativeJson(future.callbackId, future);
+    }
+
+    void accepted(PendingFuture<?> future, int timeoutMs) {
+        long guardTimeoutMs = Math.max(1L, timeoutMs) + 1_000L;
+        future.deadlineMillis = System.currentTimeMillis() + guardTimeoutMs;
+        if (!watchdogStarted.get() && watchdogStarted.compareAndSet(false, true)) {
+            startWatchdog();
+        }
     }
 
     void accepted(long callbackId, CompletableFuture<?> future, int timeoutMs) {
+        if (future instanceof PendingFuture<?> pending) {
+            accepted(pending, timeoutMs);
+            return;
+        }
         long guardTimeoutMs = Math.max(1L, timeoutMs) + 1_000L;
-        future.orTimeout(guardTimeoutMs, TimeUnit.MILLISECONDS)
+        future.orTimeout(guardTimeoutMs, java.util.concurrent.TimeUnit.MILLISECONDS)
                 .whenComplete((ignored, error) -> removePending(callbackId));
     }
 
@@ -57,47 +75,47 @@ final class PendingNativeCacheOperations {
 
     @SuppressWarnings("unchecked")
     boolean completeBytes(long callbackId, byte[] value, String errorMessage) {
-        Pending<?> operation = removePending(callbackId);
+        PendingFuture<?> operation = removePending(callbackId);
         if (operation == null) {
             return false;
         }
         if (errorMessage == null) {
-            return ((CompletableFuture<byte[]>) operation.future()).complete(value);
+            return ((PendingFuture<byte[]>) operation).complete(value);
         }
-        return operation.future().completeExceptionally(new RedisCacheException(errorMessage));
+        return operation.completeExceptionally(new RedisCacheException(errorMessage));
     }
 
     @SuppressWarnings("unchecked")
     boolean completeNativeJson(long callbackId, int nativeId, String errorMessage) {
-        Pending<?> operation = removePending(callbackId);
+        PendingFuture<?> operation = removePending(callbackId);
         if (operation == null) {
             return false;
         }
         if (errorMessage != null) {
-            return operation.future().completeExceptionally(new RedisCacheException(errorMessage));
+            return operation.completeExceptionally(new RedisCacheException(errorMessage));
         }
         NativeCacheResponseHandle handle = nativeId > 0
                 ? new NativeCacheResponseHandle(nativeId)
                 : null;
-        return ((CompletableFuture<NativeCacheResponseHandle>) operation.future()).complete(handle);
+        return ((PendingFuture<NativeCacheResponseHandle>) operation).complete(handle);
     }
 
     void closeClient(int clientId) {
         RedisCacheException error = new RedisCacheException("Native Redis client was closed");
         for (int i = 0; i < SLOT_COUNT; i++) {
-            Pending<?> operation = fastSlots.get(i);
-            if (operation != null && operation.clientId() == clientId
+            PendingFuture<?> operation = fastSlots.get(i);
+            if (operation != null && operation.clientId == clientId
                     && fastSlots.compareAndSet(i, operation, null)) {
                 activeCount.decrementAndGet();
-                operation.future().completeExceptionally(error);
+                operation.completeExceptionally(error);
             }
         }
         if (!overflow.isEmpty()) {
             for (var entry : overflow.entrySet()) {
-                Pending<?> operation = entry.getValue();
-                if (operation.clientId() == clientId && overflow.remove(entry.getKey(), operation)) {
+                PendingFuture<?> operation = entry.getValue();
+                if (operation.clientId == clientId && overflow.remove(entry.getKey(), operation)) {
                     activeCount.decrementAndGet();
-                    operation.future().completeExceptionally(error);
+                    operation.completeExceptionally(error);
                 }
             }
         }
@@ -107,25 +125,71 @@ final class PendingNativeCacheOperations {
         return activeCount.get();
     }
 
-    private void putPending(Pending<?> entry) {
-        int slot = (int) (entry.callbackId() & SLOT_MASK);
+    private void startWatchdog() {
+        Thread thread = new Thread(this::watchdogLoop, "rust-cache-async-watchdog");
+        thread.setDaemon(true);
+        thread.start();
+    }
+
+    private void watchdogLoop() {
+        while (!Thread.currentThread().isInterrupted()) {
+            try {
+                Thread.sleep(WATCHDOG_POLL_MS);
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                return;
+            }
+            if (activeCount.get() == 0) {
+                continue;
+            }
+            long now = System.currentTimeMillis();
+            for (int i = 0; i < SLOT_COUNT; i++) {
+                PendingFuture<?> operation = fastSlots.get(i);
+                if (operation == null) {
+                    continue;
+                }
+                long deadline = operation.deadlineMillis;
+                if (deadline != 0L && now >= deadline
+                        && fastSlots.compareAndSet(i, operation, null)) {
+                    activeCount.decrementAndGet();
+                    operation.completeExceptionally(new TimeoutException("Native Redis async guard timeout exceeded"));
+                }
+            }
+            if (!overflow.isEmpty()) {
+                for (var entry : overflow.entrySet()) {
+                    PendingFuture<?> operation = entry.getValue();
+                    long deadline = operation.deadlineMillis;
+                    if (deadline != 0L && now >= deadline && overflow.remove(entry.getKey(), operation)) {
+                        activeCount.decrementAndGet();
+                        operation.completeExceptionally(new TimeoutException("Native Redis async guard timeout exceeded"));
+                    }
+                }
+            }
+        }
+    }
+
+    private void putPending(PendingFuture<?> entry) {
+        int slot = (int) (entry.callbackId & SLOT_MASK);
         if (fastSlots.compareAndSet(slot, null, entry)) {
             activeCount.incrementAndGet();
             return;
         }
-        overflow.put(entry.callbackId(), entry);
+        overflow.put(entry.callbackId, entry);
         activeCount.incrementAndGet();
     }
 
-    private Pending<?> removePending(long callbackId) {
+    PendingFuture<?> removePending(long callbackId) {
         int slot = (int) (callbackId & SLOT_MASK);
-        Pending<?> existing = fastSlots.get(slot);
-        if (existing != null && existing.callbackId() == callbackId
+        PendingFuture<?> existing = fastSlots.get(slot);
+        if (existing != null && existing.callbackId == callbackId
                 && fastSlots.compareAndSet(slot, existing, null)) {
             activeCount.decrementAndGet();
             return existing;
         }
-        Pending<?> removed = overflow.remove(callbackId);
+        if (overflow.isEmpty()) {
+            return null;
+        }
+        PendingFuture<?> removed = overflow.remove(callbackId);
         if (removed != null) {
             activeCount.decrementAndGet();
         }
@@ -140,11 +204,31 @@ final class PendingNativeCacheOperations {
         throw new IllegalStateException("Native cache callback id space exhausted");
     }
 
+    static final class PendingFuture<T> extends CompletableFuture<T> {
+        private final PendingNativeCacheOperations owner;
+        final long callbackId;
+        final int clientId;
+        volatile long deadlineMillis;
+
+        PendingFuture(PendingNativeCacheOperations owner, long callbackId, int clientId) {
+            this.owner = owner;
+            this.callbackId = callbackId;
+            this.clientId = clientId;
+        }
+
+        @Override
+        public boolean cancel(boolean mayInterruptIfRunning) {
+            boolean cancelled = super.cancel(mayInterruptIfRunning);
+            if (cancelled) {
+                owner.removePending(callbackId);
+            }
+            return cancelled;
+        }
+    }
+
     record PendingBytes(long callbackId, CompletableFuture<byte[]> future) {}
 
     record PendingNativeJson(
             long callbackId,
             CompletableFuture<NativeCacheResponseHandle> future) {}
-
-    private record Pending<T>(long callbackId, int clientId, CompletableFuture<T> future) {}
 }
