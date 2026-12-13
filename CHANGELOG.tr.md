@@ -1,5 +1,11 @@
 # Değişiklikler
 
+## [0.14.0] - 2026-12-13
+
+- İstek başı asenkron zaman aşımı sarmalayıcıları tek tahsisli `PendingFuture` ile değiştirildi ve L1 sürümlü okuyucu sıcak yolları yalınlaştırıldı; native katmandaki RESP2 ardışık düzenli asenkron Redis okuma hatları, 32 KiB kilitsiz küme yönlendirmesi ve beklemesiz sürüm okumalarıyla birleştirildi (OpenJ9 21 eşli A/B `c=16`: RPS +%49,75 PASS, p99 -%56,52 / havuzlu -%65,10 PASS, CPU/istek -%33,33, ölçüm tepesi -29,60 MiB PASS, boştaki anon -0,89 MiB PASS, OpenJ9 JIT -182,4 KB / -%21,4).
+- REST/platform `4.14.0` ile hizalandı; paketli 4-platform native ikililer `rust-spring` `c2db915` (`Native Build #49112741454`; GLIBC `2.17` alt sınırı, SHA-256 provenance doğrulamalı) kaynağından senkronize edildi. Redis ABI `6` değişmedi.
+- [Geçiş notları](docs/RELEASE_NOTES_v0.14.0.tr.md).
+
 ## [0.13.0] - 2026-12-12
 
 - Beklemesiz `VersionedL1Cache` pinleri, önbellek-satırı hizalı durum/şerit sayaçları, önbellekli native ABI kontrolü ve kilitsiz bekleyen async slotları eklendi (`M-05`; `m05-cache-http-c8`: RPS +%20,61 PASS, p90 -%18,32, CPU/istek -%16,89, ölçüm tepesi -13,14 MiB, OpenJ9 JIT -157,6 KB / -%12,3).
