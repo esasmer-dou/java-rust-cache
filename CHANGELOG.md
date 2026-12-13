@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.14.0] - 2026-12-13
+
+- Replaced per-request async timeout wrappers with single-allocation `PendingFuture` instances and streamlined L1 versioned reader hot paths, paired with RESP2 pipelined async Redis read lanes, 32 KiB lock-free cluster routing, and wait-free deferred version lookups (OpenJ9 21 paired A/B `c=16`: RPS +49.75% PASS, p99 -56.52% / pooled -65.10% PASS, CPU/req -33.33%, measure peak -29.60 MiB PASS, post-idle anon -0.89 MiB PASS, OpenJ9 JIT -182.4 KB / -21.4%).
+- Align with REST/platform `4.14.0`; packaged 4-platform native binaries synchronized from `rust-spring` `c2db915` (`Native Build #49112741454`; GLIBC `2.17` floor, SHA-256 provenance verified). Redis ABI `6` unchanged.
+- [Upgrade notes](docs/RELEASE_NOTES_v0.14.0.md).
+
 ## [0.13.0] - 2026-12-12
 
 - Wait-free `VersionedL1Cache` pins, cache-line padded state/stripes, cached native ABI version probe, and lock-free pending async completion slots (`M-05`; `m05-cache-http-c8`: RPS +20.61% PASS, p90 -18.32%, CPU/req -16.89%, measure peak -13.14 MiB, OpenJ9 JIT -157.6 KB / -12.3%).
