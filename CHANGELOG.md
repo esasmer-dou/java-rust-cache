@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.14.2] - 2026-12-13
+
+- Aligned with `rust-java-rest` `4.14.2` and synchronized 4-platform native binaries from `rust-spring` `v4.14.2` (`ac5bf95`; GLIBC `2.17` floor, SHA-256 provenance verified), carrying startup-only Glowroot allocator trimming and hot-path counter inlining. Redis ABI `6` unchanged.
+
 ## [0.14.1] - 2026-12-13
 
 - Aligned with `rust-java-rest` `4.14.1` and synchronized 4-platform native binaries from `rust-spring` `v4.14.1` (`25145a5`; GLIBC `2.17` floor, SHA-256 provenance verified), carrying periodic allocator page reclamation after Glowroot export cycles. Redis ABI `6` unchanged.
