@@ -23,8 +23,9 @@ public final class CacheResponses {
     private static final String DEFAULT_MISS_MESSAGE = "Redis snapshot is not available yet";
     private static final boolean PROBLEM_DETAILS = com.reactor.rust.config.PropertiesLoader.getBoolean(
             "reactor.cache.http.problem-details", false);
-    // Default on since the 2026-11-29 paired measurement (P03): 82 KB segment c64 RPS 0.996, p99 0.967, memory PASS.
-    // Small snapshots still copy (min-bytes below), so only large responses take the native path.
+    // Zero-GlobalRef off-heap L1 slab handoff eliminates per-response JNI callbacks for large
+    // snapshots (>= 64 KiB) that exceed the direct JNI output buffer; smaller payloads stay on
+    // the single-copy direct output buffer path unless overridden by property.
     private static final boolean NATIVE_SNAPSHOTS = com.reactor.rust.config.PropertiesLoader.getBoolean(
             "reactor.cache.http.native-snapshot-enabled", true);
     private static final int NATIVE_SNAPSHOT_MIN_BYTES = Math.max(0,
