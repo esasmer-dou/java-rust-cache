@@ -15,10 +15,13 @@ final class PendingNativeCacheOperations {
 
     private static final int SLOT_COUNT = 4096;
     private static final int SLOT_MASK = SLOT_COUNT - 1;
+    // Stride each slot across a 64-byte cache line (16 refs @ 4B compressed oops) to prevent false sharing.
+    private static final int SLOT_STRIDE_SHIFT = 4;
     private static final long WATCHDOG_POLL_MS = 250L;
 
     private final AtomicLong callbackIds = new AtomicLong(1);
-    private final AtomicReferenceArray<PendingFuture<?>> fastSlots = new AtomicReferenceArray<>(SLOT_COUNT);
+    private final AtomicReferenceArray<PendingFuture<?>> fastSlots =
+            new AtomicReferenceArray<>(SLOT_COUNT << SLOT_STRIDE_SHIFT);
     private final ConcurrentHashMap<Long, PendingFuture<?>> overflow = new ConcurrentHashMap<>();
     private final AtomicInteger activeCount = new AtomicInteger();
     private final AtomicBoolean watchdogStarted = new AtomicBoolean();
@@ -103,9 +106,10 @@ final class PendingNativeCacheOperations {
     void closeClient(int clientId) {
         RedisCacheException error = new RedisCacheException("Native Redis client was closed");
         for (int i = 0; i < SLOT_COUNT; i++) {
-            PendingFuture<?> operation = fastSlots.get(i);
+            int idx = i << SLOT_STRIDE_SHIFT;
+            PendingFuture<?> operation = fastSlots.get(idx);
             if (operation != null && operation.clientId == clientId
-                    && fastSlots.compareAndSet(i, operation, null)) {
+                    && fastSlots.compareAndSet(idx, operation, null)) {
                 activeCount.decrementAndGet();
                 operation.completeExceptionally(error);
             }
@@ -144,13 +148,14 @@ final class PendingNativeCacheOperations {
             }
             long now = System.currentTimeMillis();
             for (int i = 0; i < SLOT_COUNT; i++) {
-                PendingFuture<?> operation = fastSlots.get(i);
+                int idx = i << SLOT_STRIDE_SHIFT;
+                PendingFuture<?> operation = fastSlots.get(idx);
                 if (operation == null) {
                     continue;
                 }
                 long deadline = operation.deadlineMillis;
                 if (deadline != 0L && now >= deadline
-                        && fastSlots.compareAndSet(i, operation, null)) {
+                        && fastSlots.compareAndSet(idx, operation, null)) {
                     activeCount.decrementAndGet();
                     operation.completeExceptionally(new TimeoutException("Native Redis async guard timeout exceeded"));
                 }
@@ -169,7 +174,7 @@ final class PendingNativeCacheOperations {
     }
 
     private void putPending(PendingFuture<?> entry) {
-        int slot = (int) (entry.callbackId & SLOT_MASK);
+        int slot = ((int) (entry.callbackId & SLOT_MASK)) << SLOT_STRIDE_SHIFT;
         if (fastSlots.compareAndSet(slot, null, entry)) {
             activeCount.incrementAndGet();
             return;
@@ -179,7 +184,7 @@ final class PendingNativeCacheOperations {
     }
 
     PendingFuture<?> removePending(long callbackId) {
-        int slot = (int) (callbackId & SLOT_MASK);
+        int slot = ((int) (callbackId & SLOT_MASK)) << SLOT_STRIDE_SHIFT;
         PendingFuture<?> existing = fastSlots.get(slot);
         if (existing != null && existing.callbackId == callbackId
                 && fastSlots.compareAndSet(slot, existing, null)) {

@@ -73,6 +73,10 @@ public abstract non-sealed class CacheReadSnapshot implements CacheReadValue, Au
 
     protected ByteBuffer nativeBuffer() { return null; }
     protected int nativeOffset() { return 0; }
+    /** Optional zero-callback off-heap L1 slot transfer; returns native response id > 0 or 0 for fallback. */
+    protected int transferNativeL1Slot() { return 0; }
+    /** Detaches Java references after a direct off-heap pin handoff (Rust owns the pin decrement). */
+    protected void detachTransferred() {}
 
     private void beginWrite() {
         if (!STATE.compareAndSet(this, 0, 1)) {
@@ -92,6 +96,12 @@ public abstract non-sealed class CacheReadSnapshot implements CacheReadValue, Au
         if (!hit() || !NativeRedisBridge.supportsBorrowedSnapshotResponse()) return 0;
         beginWrite();
         try {
+            int directL1Id = transferNativeL1Slot();
+            if (directL1Id > 0) {
+                state = 2;
+                detachTransferred();
+                return directL1Id;
+            }
             ByteBuffer buffer = nativeBuffer();
             if (buffer == null) {
                 if (finishWrite(false)) release();

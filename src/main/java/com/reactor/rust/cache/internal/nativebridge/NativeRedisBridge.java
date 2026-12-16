@@ -358,6 +358,30 @@ public final class NativeRedisBridge {
         }
     }
 
+    public static boolean supportsL1SlabResponse() { return L1SlabSupport.AVAILABLE; }
+
+    private static final class L1SlabSupport {
+        static final boolean AVAILABLE = available();
+        private static boolean available() {
+            try { return nativeL1SlabVersion() == 1; }
+            catch (UnsatisfiedLinkError legacy) { return false; }
+        }
+    }
+
+    public static int registerL1Slab(ByteBuffer dataSlab, ByteBuffer stateSlab, int slotCount) {
+        return nativeRegisterL1Slab(dataSlab, stateSlab, slotCount);
+    }
+
+    public static void unregisterL1Slab(int slabId) {
+        if (slabId > 0) {
+            nativeUnregisterL1Slab(slabId);
+        }
+    }
+
+    public static int borrowedL1SlotResponse(int slabId, int slot, int offset, int length) {
+        return nativeBorrowedL1SlotResponse(slabId, slot, offset, length);
+    }
+
     public static boolean supportsBorrowedSnapshotResponse() { return BorrowedSnapshotSupport.AVAILABLE; }
 
     private static final class BorrowedSnapshotSupport {
@@ -769,6 +793,10 @@ public final class NativeRedisBridge {
     private static native int nativeOwnedSnapshotPlanVersion();
     private static native void nativeOwnedSnapshotPutPlan(int clientId, long batch, int kind, long id,
             String name, String value, int planId, ByteBuffer packet, int length);
+    private static native int nativeL1SlabVersion();
+    private static native int nativeRegisterL1Slab(ByteBuffer dataSlab, ByteBuffer stateSlab, int slotCount);
+    private static native void nativeUnregisterL1Slab(int slabId);
+    private static native int nativeBorrowedL1SlotResponse(int slabId, int slot, int offset, int length);
     private static native int nativeBorrowedSnapshotVersion();
     private static native int nativeBorrowedSnapshotResponse(ByteBuffer buffer, int offset, int length, Object owner);
     private static native int nativeBorrowedPinnedSnapshotVersion();
