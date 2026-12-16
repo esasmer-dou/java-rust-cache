@@ -5,11 +5,13 @@ import com.reactor.rust.cache.core.RedisCacheException;
 
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReferenceArray;
+import java.util.concurrent.locks.LockSupport;
 
 final class PendingNativeCacheOperations {
 
@@ -17,7 +19,7 @@ final class PendingNativeCacheOperations {
     private static final int SLOT_MASK = SLOT_COUNT - 1;
     // Stride each slot across a 64-byte cache line (16 refs @ 4B compressed oops) to prevent false sharing.
     private static final int SLOT_STRIDE_SHIFT = 4;
-    private static final long WATCHDOG_POLL_MS = 250L;
+    private static final long WATCHDOG_POLL_NANOS = TimeUnit.MILLISECONDS.toNanos(250L);
 
     private final AtomicLong callbackIds = new AtomicLong(1);
     private final AtomicReferenceArray<PendingFuture<?>> fastSlots =
@@ -25,6 +27,8 @@ final class PendingNativeCacheOperations {
     private final ConcurrentHashMap<Long, PendingFuture<?>> overflow = new ConcurrentHashMap<>();
     private final AtomicInteger activeCount = new AtomicInteger();
     private final AtomicBoolean watchdogStarted = new AtomicBoolean();
+    private final AtomicBoolean watchdogParked = new AtomicBoolean();
+    private volatile Thread watchdogThread;
 
     <T> PendingFuture<T> beginFuture(int clientId) {
         long callbackId = nextCallbackId();
@@ -46,7 +50,14 @@ final class PendingNativeCacheOperations {
     void accepted(PendingFuture<?> future, int timeoutMs) {
         long guardTimeoutMs = Math.max(1L, timeoutMs) + 1_000L;
         future.deadlineMillis = System.currentTimeMillis() + guardTimeoutMs;
-        if (!watchdogStarted.get() && watchdogStarted.compareAndSet(false, true)) {
+        if (watchdogStarted.get()) {
+            if (watchdogParked.get() && watchdogParked.compareAndSet(true, false)) {
+                Thread thread = watchdogThread;
+                if (thread != null) {
+                    LockSupport.unpark(thread);
+                }
+            }
+        } else if (watchdogStarted.compareAndSet(false, true)) {
             startWatchdog();
         }
     }
@@ -132,15 +143,26 @@ final class PendingNativeCacheOperations {
     private void startWatchdog() {
         Thread thread = new Thread(this::watchdogLoop, "rust-cache-async-watchdog");
         thread.setDaemon(true);
+        watchdogThread = thread;
         thread.start();
     }
 
     private void watchdogLoop() {
         while (!Thread.currentThread().isInterrupted()) {
-            try {
-                Thread.sleep(WATCHDOG_POLL_MS);
-            } catch (InterruptedException interrupted) {
-                Thread.currentThread().interrupt();
+            if (activeCount.get() == 0) {
+                watchdogParked.set(true);
+                if (activeCount.get() == 0) {
+                    LockSupport.park();
+                    watchdogParked.set(false);
+                    if (Thread.currentThread().isInterrupted()) {
+                        return;
+                    }
+                    continue;
+                }
+                watchdogParked.set(false);
+            }
+            LockSupport.parkNanos(WATCHDOG_POLL_NANOS);
+            if (Thread.currentThread().isInterrupted()) {
                 return;
             }
             if (activeCount.get() == 0) {
