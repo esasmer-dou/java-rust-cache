@@ -22,6 +22,9 @@ public final class VersionedL1Cache implements AutoCloseable {
     private static final int STATE_BYTE_SHIFT = 6; // 64 bytes per slot state
     private static final int HIT_STRIPE_COUNT = 8;
     private static final int HIT_STRIPE_MASK = HIT_STRIPE_COUNT - 1;
+    private static final int ASCII_KEY_FLAG = 1 << 30;
+    private static final int KEY_LEN_MASK = ASCII_KEY_FLAG - 1;
+    private static final boolean NATIVE_LITTLE_ENDIAN = ByteOrder.nativeOrder() == ByteOrder.LITTLE_ENDIAN;
     private static final VarHandle STATE_VIEW =
             MethodHandles.byteBufferViewVarHandle(long[].class, ByteOrder.nativeOrder());
 
@@ -222,7 +225,7 @@ public final class VersionedL1Cache implements AutoCloseable {
 
     private int pinSlot(ByteBuffer memory, long key, String text, String tail, long expectedEpoch, long now) {
         if (memory == null) throw new IllegalStateException("L1 is closed");
-        if (expectedEpoch == EXHAUSTED || expectedEpoch != epoch.get()) { misses.incrementAndGet(); return -1; }
+        if (expectedEpoch == EXHAUSTED) { misses.incrementAndGet(); return -1; }
         int keyLen = keyLength(text, tail);
         int first = set(key);
         for (int slot = first; slot < first + 2; slot++) {
@@ -230,7 +233,9 @@ public final class VersionedL1Cache implements AutoCloseable {
             if (state < 0 || state >= Integer.MAX_VALUE) continue;
             // Speculative lock-free pre-check after acquire read of slot state:
             // avoids wasted atomic op on empty slots, 2nd-way hits, and misses.
-            if (epochs[slot] != expectedEpoch || keys[slot] != key || keyLengths[slot] != keyLen) continue;
+            int storedLen = keyLengths[slot];
+            int rawLen = storedLen < 0 ? storedLen : (storedLen & KEY_LEN_MASK);
+            if (epochs[slot] != expectedEpoch || keys[slot] != key || rawLen != keyLen) continue;
             long prev = addState(slot, 1L);
             if (prev < 0 || prev >= Integer.MAX_VALUE) {
                 addState(slot, -1L);
@@ -298,9 +303,10 @@ public final class VersionedL1Cache implements AutoCloseable {
             boolean keep = false;
             try {
                 epochs[slot] = 0;
-                writeKey(memory, slotOffset(slot), text, tail);
+                boolean ascii = writeKey(memory, slotOffset(slot), text, tail);
                 memory.put(payloadOffset(slot), value, 0, value.length);
-                keys[slot] = key; keyLengths[slot] = keyLength;
+                keys[slot] = key;
+                keyLengths[slot] = (keyLength >= 0 && ascii) ? (keyLength | ASCII_KEY_FLAG) : keyLength;
                 lengths[slot] = value.length; inserted[slot] = now;
                 stale[slot] = status == CacheReadResult.Status.STALE_HIT;
                 if (slab == null || epoch.get() != expectedEpoch) return -1;
@@ -317,9 +323,32 @@ public final class VersionedL1Cache implements AutoCloseable {
         return -1;
     }
 
-    private static void writeKey(ByteBuffer memory, int offset, String text, String tail) {
-        if (text == null) return;
+    private static boolean isAscii(String s) {
+        int len = s.length();
+        for (int i = 0; i < len; i++) {
+            if (s.charAt(i) > 0x7F) return false;
+        }
+        return true;
+    }
+
+    private static boolean writeKey(ByteBuffer memory, int offset, String text, String tail) {
+        if (text == null) return false;
         int textLen = text.length();
+        if (isAscii(text) && (tail == null || isAscii(tail))) {
+            for (int i = 0; i < textLen; i++) {
+                memory.put(offset + i, (byte) text.charAt(i));
+            }
+            if (tail != null) {
+                int tailBase = offset + textLen;
+                memory.put(tailBase, (byte) ':');
+                tailBase++;
+                int tailLen = tail.length();
+                for (int i = 0; i < tailLen; i++) {
+                    memory.put(tailBase + i, (byte) tail.charAt(i));
+                }
+            }
+            return true;
+        }
         for (int i = 0; i < textLen; i++) {
             memory.putChar(offset + (i << 1), text.charAt(i));
         }
@@ -332,18 +361,53 @@ public final class VersionedL1Cache implements AutoCloseable {
                 memory.putChar(tailBase + (i << 1), tail.charAt(i));
             }
         }
+        return false;
     }
 
     private boolean sameKey(ByteBuffer memory, int slot, String text, String tail, int expectedLength) {
-        if (text == null) return keyLengths[slot] == -1;
-        if (keyLengths[slot] != expectedLength) return false;
+        int stored = keyLengths[slot];
+        if (text == null) return stored == -1;
+        if (stored < 0 || (stored & KEY_LEN_MASK) != expectedLength) return false;
         int offset = slotOffset(slot);
         int textLen = text.length();
+        if ((stored & ASCII_KEY_FLAG) != 0) {
+            if (!asciiEquals(memory, offset, text, textLen)) return false;
+            if (tail != null) {
+                int tailBase = offset + textLen;
+                if (memory.get(tailBase) != (byte) ':') return false;
+                return asciiEquals(memory, tailBase + 1, tail, tail.length());
+            }
+            return true;
+        }
         if (!charsEqual(memory, offset, text, textLen)) return false;
         if (tail != null) {
             int tailBase = offset + (textLen << 1);
             if (memory.getChar(tailBase) != ':') return false;
             return charsEqual(memory, tailBase + 2, tail, tail.length());
+        }
+        return true;
+    }
+
+    private static boolean asciiEquals(ByteBuffer memory, int offset, String value, int len) {
+        int i = 0;
+        if (NATIVE_LITTLE_ENDIAN) {
+            int unrolled8 = len & ~7;
+            for (; i < unrolled8; i += 8) {
+                long w = memory.getLong(offset + i);
+                if ((w & 0xFFL) != value.charAt(i)
+                        || ((w >>> 8) & 0xFFL) != value.charAt(i + 1)
+                        || ((w >>> 16) & 0xFFL) != value.charAt(i + 2)
+                        || ((w >>> 24) & 0xFFL) != value.charAt(i + 3)
+                        || ((w >>> 32) & 0xFFL) != value.charAt(i + 4)
+                        || ((w >>> 40) & 0xFFL) != value.charAt(i + 5)
+                        || ((w >>> 48) & 0xFFL) != value.charAt(i + 6)
+                        || ((w >>> 56) & 0xFFL) != value.charAt(i + 7)) {
+                    return false;
+                }
+            }
+        }
+        for (; i < len; i++) {
+            if ((memory.get(offset + i) & 0xFF) != value.charAt(i)) return false;
         }
         return true;
     }
