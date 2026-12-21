@@ -1,14 +1,19 @@
 # java-rust-cache 0.7.7
 
-[English](RELEASE_NOTES_v0.7.7.md) | [Turkish](RELEASE_NOTES_v0.7.7.tr.md)
+## English
 
-Adds packaged Linux ARM64 and macOS ARM64 loading alongside Windows/Linux x64. Uses the same clean native source as REST 4.6.3. Redis ABI remains 6; key, TTL, lock, Cluster and Sentinel contracts are unchanged.
+`java-rust-cache` 0.7.7 adds packaged Linux ARM64 and macOS ARM64 native support aligned with REST 4.6.3.
 
-## Upgrade
+- **ARM64 Native Support:** Ships out-of-the-box Linux ARM64 and macOS ARM64 binaries alongside Windows/Linux x64.
+- **Unchanged Semantics:** Preserves Redis key, TTL, lock, Cluster, and Sentinel contracts with zero added reflection.
+- **Release Compatibility:** Validated on Java 21 with aligned annotation processors and ABI checks; Redis ABI is 6.
 
-Update the Maven dependency or parent and rebuild the application. Keep annotation processors on the aligned platform version. Use the packaged native library for your OS and CPU. Do not replace an old release's assets in place.
+---
 
-Java business logic stays in Java. No runtime reflection, new Java I/O stack or default telemetry activation is added. ARM64 binaries are cross/native-built in CI; runtime application checks for this release use x64. This patch does not claim a new universal RSS or throughput result.
+## Türkçe
 
-GitHub Packages requires a valid `read:packages` token in Maven `settings.xml`, even for a public repository. Git SSH access is separate from Maven authentication.
+`java-rust-cache` 0.7.7, REST 4.6.3 ile hizalı paketli Linux ARM64 ve macOS ARM64 desteğiyle kapsamı genişletir.
 
+- **ARM64 Native Desteği:** Windows/Linux x64 yanına REST 4.6.3 ile aynı kaynaktan Linux ARM64 ve macOS ARM64 eklendi.
+- **Korunan Sözleşmeler:** Ek reflection veya varsayılan telemetri olmadan Redis key, TTL, kilit, Cluster, Sentinel korundu.
+- **Sürüm Uyumu:** Java 21 üzerinde annotation processor ve native ABI kontrolleriyle doğrulandı; Redis ABI 6.

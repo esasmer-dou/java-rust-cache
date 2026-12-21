@@ -1,17 +1,19 @@
 # java-rust-cache 0.7.6
 
-[English](RELEASE_NOTES_v0.7.6.md) | [Turkish](RELEASE_NOTES_v0.7.6.tr.md)
+## English
 
-`0.7.6` aligns the standalone cache runtime with `rust-java-rest:4.6.0` and Glowroot native ABI `4`.
+`java-rust-cache` 0.7.6 aligns the standalone cache runtime with `rust-java-rest:4.6.0` and upgrades Glowroot ABI to 4.
 
-## What Users Get
+- **Telemetry ABI Update:** Targets `rust-java-rest:4.6.0` for optional REST integration and advances Glowroot ABI to 4.
+- **Unchanged Contracts:** Public cache APIs, Redis topology, projection contracts, TTLs, and locking remain unchanged.
+- **ABI Compatibility:** Ships Windows/Linux binaries (REST 29, Dubbo 7, Redis 6, Glowroot 4); avoid older binaries.
 
-- The optional REST dependency now targets `4.6.0`.
-- Standalone cache applications package the same clean Windows and GLIBC 2.17 Linux native
-  revision used by REST `4.6.0`.
-- REST ABI `29`, Dubbo ABI `7`, and Redis ABI `6` are unchanged. Glowroot ABI moves from `3` to `4`.
-- Cache APIs, Redis topology configuration, projection contracts, TTL behavior, locks, and Java
-  business code are unchanged.
+---
 
-Use the DLL/SO carried by this package. Do not combine `java-rust-cache:0.7.5` with the coordinated
-REST `4.6.0` runtime in one process.
+## Türkçe
+
+`java-rust-cache` 0.7.6, cache runtime'ını `rust-java-rest:4.6.0` ile hizalar ve Glowroot ABI'yi 4'e yükseltir.
+
+- **Telemetry ABI Uyumu:** İsteğe bağlı REST entegrasyonu için `rust-java-rest:4.6.0` hedeflenir; Glowroot ABI 4 oldu.
+- **Korunan Kurallar:** Açık cache API'leri, Redis topolojisi, projeksiyon, TTL ve kilitleme davranışları değişmedi.
+- **ABI Uyumu:** Windows ve GLIBC 2.17 Linux binary'leri (REST 29, Dubbo 7, Redis 6, Glowroot 4) içerir.

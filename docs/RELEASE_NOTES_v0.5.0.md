@@ -1,46 +1,19 @@
 # java-rust-cache 0.5.0
 
-`0.5.0` reduces application boilerplate while keeping Redis transport, pooling, topology handling,
-timeouts, and backpressure in Rust.
+## English
 
-## What Users Get
+`java-rust-cache` 0.5.0 cuts boilerplate and splits reader and writer contracts while keeping Redis I/O in Rust.
 
-- Build-time projection registry generation in a separate `codegen` JAR.
-- Declarative projection IDs and indexes shared by cache readers and writers.
-- `CacheResponses` and explicit `CacheResponsePolicy` helpers for predictable REST cache-hit,
-  not-found, and unavailable responses.
-- Reusable projection reader and writer application wiring.
-- Separate `VersionedJsonCacheReader` and `VersionedJsonCacheWriter` APIs, so read-only and write-only
-  processes do not expose operations they should not use.
+- **Role-Split APIs:** Separates `VersionedJsonCacheReader` and `VersionedJsonCacheWriter` for single-role apps.
+- **Codegen & Responses:** Adds projection codegen in `codegen` JAR plus `CacheResponses` and `CacheResponsePolicy`.
+- **API Cleanup:** Replaces `RustCache.versionedJson` shortcuts; aligns with `rust-java-rest:4.0.0` on Redis ABI 6.
 
-## Dependency
+---
 
-```xml
-<dependency>
-  <groupId>com.reactor</groupId>
-  <artifactId>java-rust-cache</artifactId>
-  <version>0.5.0</version>
-</dependency>
-```
+## Türkçe
 
-The aligned REST framework version is `rust-java-rest:4.0.0`. Redis native ABI remains `6`; no new
-DLL or SO contract is introduced by this release.
+`java-rust-cache` 0.5.0, Redis aktarımını Rust'ta tutarak şablon kodu azaltır ve reader/writer sözleşmelerini ayırır.
 
-## Migration From 0.4.x
-
-| Removed compatibility API | Use instead |
-|---------------------------|-------------|
-| `RustCache.versionedJson(...)` / `VersionedJsonCache` | `versionedJsonReader(...)` or `versionedJsonWriter(...)` |
-| `CacheResponses.json(result, code)` | `CacheResponses.json(result, CacheResponsePolicy...)` |
-| legacy not-found policy shortcut | an explicit `CacheResponsePolicy` |
-
-This separation is intentional. A cache reader should not allocate or expose writer state, and a
-writer should not accidentally perform online reads.
-
-## Production Notes
-
-- Keep reader and writer processes separate.
-- Use explicit Sentinel or Cluster topology settings when required.
-- Set projection TTL longer than its refresh interval.
-- Keep lock names projection-specific when replicas may refresh different projections in parallel.
-- Tune pool, permit, timeout, and retry values with container RSS, p99, and error-rate measurements.
+- **Rol Bazlı API:** Salt okunur/yazılır süreçler için `VersionedJsonCacheReader` ve `VersionedJsonCacheWriter` ayrıldı.
+- **Codegen ve Yanıtlar:** Ayrı `codegen` JAR içinde kayıt üretimi ile `CacheResponses` ve `CacheResponsePolicy` eklendi.
+- **API Temizliği:** Eski `RustCache.versionedJson` kısayolları kalktı; `rust-java-rest:4.0.0` ve Redis ABI 6 ile uyumlu.

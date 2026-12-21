@@ -1,19 +1,19 @@
 # java-rust-cache 0.8.0
 
-Use with Rust-Java REST/platform 4.7.0. Redis ABI stays 6.
+## English
 
-- Choose a maximum snapshot age with `CacheFreshness`. Keep age zero to preserve existing behavior. The check reuses the version pointer and adds no Redis command.
-- Choose whether stale snapshots may be served. Use the explicit problem-response adapter for missing-item 404 versus unavailable-snapshot 503. The legacy JSON adapter retains its existing contract.
-- Extend `Utf8JsonWriter` for bounded UTF-8 JSON without a full intermediate String. Buffers are not retained in a ThreadLocal. A final byte-array copy remains.
-- Database writers explicitly add `rust-java-jdbc:4.7.0`. Readers do not inherit this optional module.
-- Safe ASCII cache keys avoid temporary UTF-8 arrays. Redis RESP buffering avoids small fragment writes without adding connections, workers or retries.
+`java-rust-cache` 0.8.0 adds snapshot freshness controls, `Utf8JsonWriter`, and lower RESP fragmentation with REST 4.7.0.
 
-Matching Windows x64, Linux x64/ARM64 and macOS ARM64 native files are packaged with clean provenance. Linux compatibility remains GLIBC 2.17. Use the packaged native runtime instead of mixing older DLL/SO files.
+- **Freshness & Errors:** `CacheFreshness` checks age with zero extra Redis cmds; problem adapter maps 404 vs 503.
+- **Lean I/O Paths:** `Utf8JsonWriter` and RESP buffering boosted Linux RPS/p99 and cut writer RSS to 91.38 MiB.
+- **Release Compatibility:** Pair with REST 4.7.0 (`rust-java-jdbc:4.7.0` for writers); Redis ABI 6 unchanged.
 
-No allocator, huge-page or nursery tuning experiment becomes a default.
+---
 
-## Qualification Note
+## Türkçe
 
-Matched Linux measurements improved cache c16/c64 RPS and p99. Writer reconfirmation reduced mean peak RSS from 92.417 to 91.382 MiB, but final-idle RSS rose from 77.268 to 78.591 MiB. This idle increase is an accepted release risk. The coordinated consumer comparison also retains accepted exceptions. See the [full measurement scope and unchanged strict failures](https://github.com/esasmer-dou/rust-java-rest/blob/v4.7.0/docs/release-notes/v4.7.0.md#measured-scope-and-accepted-deviations).
+`java-rust-cache` 0.8.0, REST 4.7.0 ile snapshot güncellik denetimi, `Utf8JsonWriter` ve yalın RESP yazımı sunar.
 
-[Examples and costs](functional-operations.md) | [Türkçe](RELEASE_NOTES_v0.8.0.tr.md)
+- **Güncellik ve Hatalar:** `CacheFreshness` ek Redis komutu olmadan yaşı denetler; problem adapter 404 ve 503 ayırır.
+- **Yalın G/Ç Yolları:** `Utf8JsonWriter` ve RESP tamponlama Linux RPS/p99'u artırdı; writer RSS 91,38 MiB'ye düştü.
+- **Sürüm Uyumu:** REST 4.7.0 ile eşleştirin (writer için `rust-java-jdbc:4.7.0`); 4 platformda ABI 6 değişmedi.

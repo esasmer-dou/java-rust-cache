@@ -1,37 +1,17 @@
 # java-rust-cache 0.3.1
 
-`0.3.1` simplifies projection-writer application startup while preserving the explicit business
-transformation and bounded scheduler model.
+## English
 
-## What's New
+`java-rust-cache` 0.3.1 simplifies projection-writer startup while keeping business logic and bounded scheduling explicit.
 
-- Added `ProjectionWriterApplication.run(...)` and `start(...)` terminal launchers.
-- Exposed the already loaded `CacheProperties` and root prefix through `ModuleContext`.
-- Added optional property-backed scheduler stack, first-run timeout, thread-name, and shutdown-name
-  settings.
-- Added typed default overloads for long and boolean cache properties.
-- Kept the builder API available for advanced scheduler customization.
+- **Terminal Launchers:** Adds `ProjectionWriterApplication.run` and `start`, exposing `CacheProperties` via `ModuleContext`.
+- **Config & Compatibility:** Adds scheduler/timeout/thread properties and typed defaults; keeps Redis ABI 5 unchanged.
 
-## Recommended Bootstrap
+---
 
-```java
-ProjectionWriterApplication.run(
-        "cache-writer.properties",
-        "sample.writer",
-        CacheWriterModule.INSTANCE);
-```
+## Türkçe
 
-## Dependency
+`java-rust-cache` 0.3.1, iş dönüşümlerini ve sınırlı zamanlamayı açık tutarak projection writer başlangıcını sadeleştirir.
 
-```xml
-<dependency>
-  <groupId>com.reactor</groupId>
-  <artifactId>java-rust-cache</artifactId>
-  <version>0.3.1</version>
-</dependency>
-```
-
-## Compatibility
-
-- Existing cache, projection, lock, and builder APIs remain available.
-- Redis native ABI remains `5`; packaged native files are unchanged.
+- **Doğrudan Başlatıcılar:** `ProjectionWriterApplication.run` ve `start` eklendi; `CacheProperties` `ModuleContext` ile açıldı.
+- **Ayarlar ve Uyum:** Zamanlayıcı, timeout, thread adı ve tipli varsayılanlar eklendi; mevcut API ve Redis ABI 5 korundu.

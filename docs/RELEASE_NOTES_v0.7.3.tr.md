@@ -1,14 +1,6 @@
 # java-rust-cache 0.7.3
 
-`0.7.3`, `rust-java-rest:4.4.1` ve `rust-spring v4.4.2` ile hizalanmış stable native provenance
-düzeltmesidir.
+`java-rust-cache` 0.7.3, tek süreçli dağıtımlar için `rust-java-rest:4.4.1` ile hizalanan bir native provenance yamasıdır.
 
-- Windows ve Linux native dosyaları aynı temiz CI kaynak commit'inden gelir.
-- Release CI; hash, ABI, 40 karakterli tam kaynak revision ve iki native dosyanın içine yazılan
-  revision değerini doğrular.
-- Redis standalone, Sentinel, Cluster, read-only, write-only ve read-write davranışı değişmez.
-- Java API'leri, projection scheduler, lock, snapshot publish ve uygulama business logic akışı
-  değişmez.
-
-İki kütüphane aynı process içindeyse `java-rust-cache:0.7.3` sürümünü `rust-java-rest:4.4.1` ile
-kullanın. Başka bir sürümden DLL/SO kopyalamayın.
+- **Doğrulanmış Provenance:** Windows ve Linux native binary'leri REST 4.4.1 hash, ABI metadata ve revizyonlarıyla eşitlendi.
+- **Sürüm Uyumu:** Standalone, Sentinel, Cluster, kilitleme ve Java API korundu; `rust-java-rest:4.4.1` ile kullanın.

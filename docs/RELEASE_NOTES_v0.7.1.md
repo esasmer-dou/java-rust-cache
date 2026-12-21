@@ -1,23 +1,17 @@
 # java-rust-cache 0.7.1
 
-`0.7.1` aligns the Redis JNI library with `rust-java-rest:4.3.0` and the clean native source
-revision used by that release.
+## English
 
-## User Impact
+`java-rust-cache` 0.7.1 aligns the Redis JNI library and packaged native binaries with `rust-java-rest:4.3.0`.
 
-- The public cache API, topology configuration, read/write modes, Sentinel support, Cluster support,
-  locks, TTL behavior, and scheduler integrations are unchanged.
-- REST ABI remains `26`, Dubbo ABI remains `7`, and Redis ABI remains `6`.
-- Windows and Linux native binaries were rebuilt and their SHA-256 provenance was refreshed.
-- Use `java-rust-cache:0.7.1` with `rust-java-rest:4.3.0` when both are in the same process.
+- **Native Alignment:** Rebuilds Windows and Linux binaries with refreshed SHA-256 provenance from the aligned source.
+- **ABI Stability:** Preserves all cache APIs, Sentinel/Cluster, locks, TTLs, and REST 26, Dubbo 7, Redis 6 ABIs.
 
-```xml
-<dependency>
-  <groupId>com.reactor</groupId>
-  <artifactId>java-rust-cache</artifactId>
-  <version>0.7.1</version>
-</dependency>
-```
+---
 
-Always load the native binary packaged with this version. Do not copy a DLL/SO from an older
-release.
+## Türkçe
+
+`java-rust-cache` 0.7.1, Redis JNI kütüphanesini ve paketli native binary dosyalarını `rust-java-rest:4.3.0` ile hizalar.
+
+- **Native Hizalama:** Windows ve Linux native binary dosyaları güncel kaynak revizyonundan yeni SHA-256 kayıtlarıyla derlendi.
+- **ABI Kararlılığı:** Tüm cache API, Sentinel/Cluster, kilit, TTL ve REST 26, Dubbo 7, Redis 6 ABI'leri değişmedi.

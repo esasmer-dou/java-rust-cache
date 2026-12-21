@@ -1,15 +1,17 @@
 # java-rust-cache 0.7.4
 
-`0.7.4` is a native provenance alignment release for applications that use
-`rust-java-rest:4.5.0` and Redis in the same process.
+## English
 
-## What Changed
+`java-rust-cache` 0.7.4 syncs native binary provenance with `rust-java-rest:4.5.0` for co-deployed single-process apps.
 
-- The packaged Windows DLL and Linux SO now come from the same clean `rust-spring v4.5.0` commit as
-  Rust-Java REST `4.5.0`.
-- The manifest records REST ABI `29`, Dubbo ABI `7`, Redis ABI `6`, and Glowroot ABI `3`.
-- The optional Rust-Java REST dependency is aligned to `4.5.0`.
-- Redis commands, topology behavior, public Java API, and Redis ABI remain unchanged.
+- **Provenance Alignment:** Aligns optional REST dep and Windows/Linux binaries with 4.5.0 so provenance checks pass.
+- **ABI Compatibility:** Keeps REST 29, Dubbo 7, Redis 6, Glowroot 3; do not mix 0.7.3 or 4.4.x native binaries.
 
-Use `java-rust-cache:0.7.4` with `rust-java-rest:4.5.0` when both libraries are in one process. Do
-not copy DLL/SO files from `0.7.3` or REST `4.4.x`; startup provenance checks reject mixed binaries.
+---
+
+## Türkçe
+
+`java-rust-cache` 0.7.4, REST ve Redis'i birlikte çalıştıran uygulamalar için provenance'ı `rust-java-rest:4.5.0` ile eşitler.
+
+- **Provenance Uyumu:** Başlangıç denetimlerinin geçmesi için REST bağımlılığı ve Windows/Linux binary'leri 4.5.0 ile eşlendi.
+- **ABI Uyumu:** REST 29, Dubbo 7, Redis 6, Glowroot 3 korundu; 0.7.3 veya 4.4.x binary'leri karıştırmayın.

@@ -1,31 +1,7 @@
-# 0.9.0
+# java-rust-cache 0.9.0
 
-Yayın tarihi: 29 Ekim 2026.
+`java-rust-cache` 0.9.0, Redis okumalarını ve heap kopyalarını azaltmak için isteğe bağlı L1 okuma ve sahipli JSON ekler.
 
-## Ne Değişti?
-
-İsteğe bağlı sürümlü L1 okuma ve sahipliği izlenen JSON yanıtları eklendi. Desteklenen yollarda Redis tekrarlarını ve Java payload dizilerini azaltır. Snapshot koruması, projection kilitleri ve okuma/yazma ayrımı korunur. Native dosya, belirlenen ana dizine sınırlı bir tamponla çıkarılır.
-
-## Nasıl Kullanırım?
-
-1. Proje sürümünü ve bağımlılıklarını aşağıdaki hizalı sürümlere güncelleyin.
-2. Uygulamayı yeniden derleyin. JAR içindeki native dosyayı kullanın; eski DLL/SO dosyasını karıştırmayın.
-3. İhtiyacınız olan özelliği [kullanım rehberinden](../docs/versioned-l1.md) seçin. İsteğe bağlı özellikler kendiliğinden açılmaz.
-4. Kendi CPU, bellek ve trafik sınırlarınızda doğrulayın. Timeout alan yazma çağrısını körlemesine tekrar göndermeyin.
-
-## Sürüm Eşleşmesi
-
-REST/platform: 4.8.0; cache: 0.9.0; Dubbo: 0.9.0; Spring Dubbo: 0.8.0; agent: 0.7.1.
-Örnek uygulamalar: 0.8.0; ortak model/arayüzler: 0.5.0.
-Native sözleşmeler değişmedi: REST 29, Dubbo 7, Spring Dubbo 3, Redis 6, Glowroot 6.
-
-## Kabul Kapsamı
-
-Java iş mantığı, sıfır-reflection yaklaşımı ve sınırlı kaynak kullanımı korunur.
-L1 isteğe bağlıdır; her iş yükünde net bellek düşüşü garanti edilmez.
-Isınma sırasında consumer retleri ayrıca izlenecek bir iyileştirme alanıdır.
-Writer için 2,695 ms mutlak p99 ve consumer için sıfır ısınma reti genel bir ürün garantisi değildir.
-Ölçüm aşamasındaki doğruluk ve hata kontrolleri korunur. Yeni bir tüm-platform performans garantisi verilmez.
-
-GitHub Packages indirmek için Maven settings.xml içindeki repository kimliği ile server kimliğini eşleştirin.
-Token, read:packages yetkisine ve gerekiyorsa private repository erişimine sahip olmalıdır. SSH yalnız Git erişimini sağlar.
+- **İsteğe Bağlı L1:** Snapshot fencing, kilitler ve rol ayrımını koruyarak isteğe bağlı L1 cache ve sahipli JSON eklendi.
+- **Ekosistem Uyumu:** REST 4.8.0, Dubbo 0.9.0, Spring Dubbo 0.8.0, agent 0.7.1 ve model/interfaces 0.5.0 uyumludur.
+- **ABI Uyumu:** JAR içindeki native runtime ile derleyin; REST 29, Dubbo 7, Spring Dubbo 3, Redis 6, Glowroot 6 korundu.

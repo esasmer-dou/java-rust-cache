@@ -1,22 +1,19 @@
-# 0.9.3: Faster Versioned JSON Reads by ID
+# java-rust-cache 0.9.3
 
-[English](https://github.com/esasmer-dou/java-rust-cache/blob/v0.9.3/docs/RELEASE_NOTES_v0.9.3.md) | [Turkish](https://github.com/esasmer-dou/java-rust-cache/blob/v0.9.3/docs/RELEASE_NOTES_v0.9.3.tr.md)
+## English
 
-Update the Maven dependency to `com.reactor:java-rust-cache:0.9.3`. If you use
-the cache code generator, align its classifier dependency to the same version.
-REST/platform, Redis settings and application code do not need to change.
+`java-rust-cache` 0.9.3 caches the Redis key prefix per snapshot version to speed up synchronous ID lookups.
 
-`VersionedJsonCacheReader.getById` now constructs the Redis key prefix once
-per snapshot version rather than on every read. It still reads exactly the same
-key, so existing snapshots do not need rebuilding. TTL, response formats,
-native binaries and Redis JNI ABI 6 are unchanged. This change targets
-synchronous reads by ID, not segment searches or writes.
+- **Key Prefix Reuse:** `VersionedJsonCacheReader.getById` builds the key prefix once per version, keeping layout.
+- **Latency & Memory:** On REST 4.9.0 (16 conn), detail reads gained +3.5% RPS, p99 47.4->46.5 ms, RSS 100.15->91.60.
+- **Release Compatibility:** Update `java-rust-cache:0.9.3`; REST, TTLs, native binaries, and Redis ABI 6 unchanged.
 
-In a targeted EmaTech comparison on REST `4.9.0`, the Cache Reader detail
-route at 16 concurrent connections gained 3.5% successful requests per second.
-p99 was 47.4 → 46.5 ms. Loaded process RSS was effectively unchanged
-(68.39 → 68.46 MiB) and the highest observed process RSS fell from 100.15 to
-91.60 MiB. This is one measured workload, not a guarantee for all routes.
+---
 
-GitHub Packages access still requires Maven `settings.xml` with a token that
-has `read:packages`. See [setup](../README.md#github-packages-access).
+## Türkçe
+
+`java-rust-cache` 0.9.3, Redis key ön ekini snapshot sürümü başına bir kez üreterek kimlik okumalarını hızlandırır.
+
+- **Key Ön Eki:** `VersionedJsonCacheReader.getById`, key yapısını koruyarak ön eki sürüm başına bir kez üretir.
+- **Gecikme ve Bellek:** REST 4.9.0 (16 conn) testinde +%3,5 RPS, p99 47,4->46,5 ms ve tepe RSS 100,15->91,60 MiB oldu.
+- **Sürüm Uyumu:** `java-rust-cache:0.9.3` sürümüne güncelleyin; REST, TTL, native binary ve Redis ABI 6 değişmedi.

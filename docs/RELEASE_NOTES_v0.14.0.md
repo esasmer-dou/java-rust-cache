@@ -1,10 +1,19 @@
-# Java-Rust Cache 0.14.0
+# java-rust-cache 0.14.0
 
-[English](RELEASE_NOTES_v0.14.0.md) | [Türkçe](RELEASE_NOTES_v0.14.0.tr.md)
+## English
 
-`java-rust-cache` 0.14.0 introduces RESP2 pipelined async Redis read lanes, single-allocation pending async futures, and a streamlined L1 versioned reader aligned with REST/platform `4.14.0`.
+`java-rust-cache` 0.14.0 adds pipelined async Redis read lanes and single-allocation futures aligned with REST 4.14.0.
 
-### Highlights
-- **Pipelined Async Reads & Futures:** Replaced per-request async timeout wrappers with single-allocation `PendingFuture` instances and paired them with RESP2 pipelined async read lanes, 32 KiB lock-free cluster routing, and wait-free deferred version lookups in the native runtime.
-- **Performance:** Paired OpenJ9 21 benchmarks (`c=16`, 0 errors) show **+49.75% RPS** (`5,482 -> 8,200`), **-56.52% p99 latency** (`31.18 -> 13.16 ms`; pooled **-65.10%**), **-33.33% CPU/req**, **-29.60 MiB** measure peak RSS (`93.21 -> 63.60 MiB`), **-0.89 MiB** post-idle anon memory, and **-21.4% (-182.4 KB)** OpenJ9 JIT footprint.
-- **Compatibility:** Update `com.reactor:java-rust-cache:0.14.0` (and its code generator classifier) alongside REST/platform `4.14.0`; Redis JNI ABI `6` is unchanged across packaged `linux-x64`, `linux-arm64`, `macos-arm64`, and `windows-x64` binaries (`rust-spring` `c2db915`, GLIBC `2.17`+).
+- **Pipelined Async Reads:** Uses single-allocation futures, lock-free routing, and wait-free version lookups.
+- **Throughput & Memory:** Boosts async RPS +49.8%, cuts p99 -56.5%, CPU/req -33.3%, peak RAM -29.6 MiB, JIT -21.4%.
+- **Release Compatibility:** Pair with `rust-java-rest` 4.14.0 across Linux/macOS/Windows; Redis JNI ABI 6 unchanged.
+
+---
+
+## Türkçe
+
+`java-rust-cache` 0.14.0, REST 4.14.0 ile uyumlu pipelined asenkron Redis okuma hatları ve tek tahsisli future sunar.
+
+- **Pipelined Asenkron Okuma:** Zaman aşımı sarmalayıcıları yerine tek tahsisli future, kilitsiz routing ve wait-free sürüm geldi.
+- **Ölçüm Kazanımları:** Asenkron RPS +%49,8 arttı; p99 -%56,5, CPU -%33,3, tepe bellek -29,6 MiB ve JIT -%21,4 düştü.
+- **Sürüm Uyumu:** `rust-java-rest` 4.14.0 ile kullanın; Linux/macOS/Windows binary paketlerinde ABI 6 korundu.

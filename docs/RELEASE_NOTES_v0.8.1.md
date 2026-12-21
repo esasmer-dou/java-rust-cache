@@ -1,20 +1,19 @@
 # java-rust-cache 0.8.1
 
-[English](RELEASE_NOTES_v0.8.1.md) | [Türkçe](RELEASE_NOTES_v0.8.1.tr.md)
+## English
 
-This coordinated patch refreshes the native runtime used when the cache runs without REST.
-It fixes exporter ownership after a very quick telemetry start/close. Cancellation before the
-exporter's first execution now releases the claim, so a later startup can succeed.
+`java-rust-cache` 0.8.1 refreshes the native runtime to fix telemetry exporter cleanup on rapid start/close cycles.
 
-Redis commands, access modes, TTL, snapshots, lock/fencing rules and Java APIs do not change.
-No worker, queue or pool default is increased. Redis ABI 6 and Glowroot ABI 6 remain unchanged.
-REST integration aligns to 4.7.1. The bundled Windows x64, Linux x64/ARM64 and macOS ARM64 files
-come from the same clean source; Linux retains the GLIBC 2.17 floor.
+- **Exporter Ownership Fix:** Canceling telemetry before first run now releases the exporter claim so next startups work.
+- **Unchanged Cache APIs:** Redis commands, access modes, TTLs, fencing, Java APIs, and pool defaults remain unchanged.
+- **Release Compatibility:** Align with REST 4.7.1 across 4-platform native runtimes; Redis 6 and Glowroot 6 unchanged.
 
-Upgrade the library and use its bundled native file. If REST is also present, align its version
-to 4.7.1. Do not combine new JARs with an explicitly configured older DLL/SO. Telemetry stays
-optional; ordinary cache operations do not start an exporter.
+---
 
-Publication requires native/correctness checks and the coordinated telemetry gate. A source branch
-is not a published package. HTTP micro-agent memory qualification is not a guarantee for every
-Redis workload or richer diagnostic profile.
+## Türkçe
+
+`java-rust-cache` 0.8.1, hızlı açılış/kapanış döngülerinde telemetri exporter temizliğini düzelten native runtime içerir.
+
+- **Exporter Sahipliği:** İlk çalışmadan önce iptal edilen telemetri artık exporter kilidini bırakır ve sonraki açılış geçer.
+- **Korunan Cache API:** Redis komutları, erişim modları, TTL, snapshot fencing, Java API ve havuz ayarları değişmedi.
+- **Sürüm Uyumu:** REST 4.7.1 ile hizalayın; 4 platform native runtime ile Redis ABI 6 ve Glowroot ABI 6 korundu.

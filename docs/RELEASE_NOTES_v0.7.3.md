@@ -1,14 +1,17 @@
 # java-rust-cache 0.7.3
 
-`0.7.3` is the stable native provenance patch aligned with `rust-java-rest:4.4.1` and
-`rust-spring v4.4.2`.
+## English
 
-- Windows and Linux native libraries come from the same clean CI source commit.
-- Release CI verifies hashes, ABI values, the complete 40-character source revision, and the
-  revision embedded in both native binaries.
-- Redis standalone, Sentinel, Cluster, read-only, write-only, and read-write behavior is unchanged.
-- Java APIs, projection scheduling, locking, snapshot publishing, and application business logic
-  are unchanged.
+`java-rust-cache` 0.7.3 is a native provenance patch aligned with `rust-java-rest:4.4.1` for single-process deployments.
 
-Use `java-rust-cache:0.7.3` with `rust-java-rest:4.4.1` when both libraries are in one process. Do
-not copy a DLL/SO from another release.
+- **Verified Provenance:** Syncs Windows and Linux binaries with verified hashes, ABI metadata, and revisions from 4.4.1.
+- **Release Compatibility:** Preserves Standalone/Sentinel/Cluster, locks, and APIs; pair `0.7.3` with REST 4.4.1.
+
+---
+
+## Türkçe
+
+`java-rust-cache` 0.7.3, tek süreçli dağıtımlar için `rust-java-rest:4.4.1` ile hizalanan bir native provenance yamasıdır.
+
+- **Doğrulanmış Provenance:** Windows ve Linux native binary'leri REST 4.4.1 hash, ABI metadata ve revizyonlarıyla eşitlendi.
+- **Sürüm Uyumu:** Standalone, Sentinel, Cluster, kilitleme ve Java API korundu; `rust-java-rest:4.4.1` ile kullanın.

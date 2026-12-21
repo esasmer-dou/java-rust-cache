@@ -1,32 +1,17 @@
 # java-rust-cache 0.7.0
 
-`0.7.0` aligns the Redis JNI library with `rust-java-rest:4.2.0` and the shared REST ABI `26`
-runtime while preserving Redis ABI `6`.
+## English
 
-## What Changed
+`java-rust-cache` 0.7.0 aligns with `rust-java-rest:4.2.0` (REST ABI 26) and isolates build-time codegen from runtime JARs.
 
-- The normal runtime JAR remains separate from the build-only cache codegen JAR.
-- Codegen classes are assembled from an explicit build directory; processor implementation classes
-  do not leak into the production runtime artifact.
-- Windows and Linux native binaries are rebuilt from the same clean `rust-spring` source revision.
-- Native provenance records REST ABI `26`, Dubbo ABI `7`, Redis ABI `6`, source revision, and
-  platform SHA-256 hashes.
-- Reader-only and writer-only starters keep disabled transport planes out of the active runtime.
+- **Runtime Isolation:** Keeps `codegen` out of runtime JARs; single-role starters omit disabled transport planes.
+- **Native Provenance:** Rebuilt binaries record REST 26, Dubbo 7, Redis 6 ABIs; do not reuse REST ABI 24 binaries.
 
-## Dependency
+---
 
-```xml
-<dependency>
-  <groupId>com.reactor</groupId>
-  <artifactId>java-rust-cache</artifactId>
-  <version>0.7.0</version>
-</dependency>
-```
+## Türkçe
 
-Use `rust-java-rest:4.2.0` when the same process exposes REST endpoints.
+`java-rust-cache` 0.7.0, `rust-java-rest:4.2.0` (REST ABI 26) ile hizalanır ve derleme kod üretimini runtime JAR'dan ayırır.
 
-## Compatibility
-
-Redis key formats, projection namespaces, TTL validation, standalone/Sentinel/Cluster topology,
-bounded pools, and generated reader APIs are unchanged. Applications must use the packaged DLL/SO
-instead of copying an older REST ABI `24` binary.
+- **Runtime Yalıtımı:** `codegen` ayrı tutulur; salt okunur/yazılır starter paketleri kapalı aktarım katmanlarını açmaz.
+- **Native Doğrulama:** Windows/Linux binary'leri REST 26, Dubbo 7, Redis 6 ABI ile yenilendi; ABI 24 dosyaları kullanmayın.

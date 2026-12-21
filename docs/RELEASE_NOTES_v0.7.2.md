@@ -1,15 +1,17 @@
 # java-rust-cache 0.7.2
 
-`0.7.2` aligns the cache library with `rust-java-rest:4.4.0` and the clean native runtime built from
-Rust revision `28688c3fca2618d469267ea4e61481a4295387f1`.
+## English
 
-- Redis behavior, Java APIs, topology support, scheduler integration, and business code are
-  unchanged.
-- The packaged DLL/SO carries REST ABI `28`, Dubbo ABI `7`, Redis ABI `6`, and Glowroot ABI `1`.
-- Release CI validates the full source revision and both platform SHA-256 values before publishing.
-- Native Redis timing aggregates can feed the optional bounded Glowroot micro telemetry plane when
-  it is enabled by the host application.
+`java-rust-cache` 0.7.2 aligns with `rust-java-rest:4.4.0` and adds optional native Redis timing for Glowroot micro telemetry.
 
-Use `java-rust-cache:0.7.2` with `rust-java-rest:4.4.0`. Do not copy a native binary from an older
-release.
+- **Micro Telemetry:** Feeds native Redis timing aggregates into the bounded Glowroot plane when enabled by host.
+- **ABI Compatibility:** Cache behavior unchanged; ships binaries for REST 28, Dubbo 7, Redis 6, and Glowroot 1.
 
+---
+
+## Türkçe
+
+`java-rust-cache` 0.7.2, `rust-java-rest:4.4.0` ile hizalanır ve Glowroot için isteğe bağlı Redis zamanlaması ekler.
+
+- **Mikro Telemetri:** Ana uygulama etkinleştirdiğinde native Redis zamanlama özetleri Glowroot düzlemine aktarılır.
+- **ABI Uyumu:** Cache davranışı ve API değişmedi; paketli binary'ler REST 28, Dubbo 7, Redis 6 ve Glowroot 1 taşır.

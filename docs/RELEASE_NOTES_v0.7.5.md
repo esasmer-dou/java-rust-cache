@@ -1,16 +1,17 @@
 # java-rust-cache 0.7.5
 
-[English](RELEASE_NOTES_v0.7.5.md) | [Turkish](RELEASE_NOTES_v0.7.5.tr.md)
+## English
 
-`0.7.5` aligns the cache library with the stable `rust-java-rest:4.5.5` native runtime.
+`java-rust-cache` 0.7.5 aligns the cache library and bundled native runtime with `rust-java-rest:4.5.5`.
 
-## What Users Get
+- **Runtime Alignment:** Updates optional REST dependency and Windows/Linux native binaries to match `rust-java-rest:4.5.5`.
+- **ABI Compatibility:** Preserves all cache APIs, Redis topology, locks, and ABIs (REST 29, Dubbo 7, Redis 6, Glowroot 3).
 
-- The optional REST dependency now targets `4.5.5`.
-- Standalone cache applications package the same clean Windows and Linux native revision used by
-  REST `4.5.5`.
-- REST ABI `29`, Dubbo ABI `7`, Redis ABI `6`, and Glowroot ABI `3` are unchanged.
-- Cache APIs, Redis topology configuration, projection contracts, TTL behavior, locks, and Java
-  business code are unchanged.
+---
 
-Use the packaged native files. Do not copy a DLL or SO from an unrelated release.
+## Türkçe
+
+`java-rust-cache` 0.7.5, cache kütüphanesini ve paketli native runtime dosyalarını `rust-java-rest:4.5.5` ile hizalar.
+
+- **Runtime Hizalaması:** İsteğe bağlı REST bağımlılığı ve Windows/Linux native binary'leri `rust-java-rest:4.5.5` ile eşitlendi.
+- **ABI Uyumu:** Tüm cache API, topoloji ve ABI sözleşmeleri (REST 29, Dubbo 7, Redis 6, Glowroot 3) korundu.
