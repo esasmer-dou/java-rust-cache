@@ -2,8 +2,8 @@
 
 [English](README.md) | [Türkçe](README.tr.md)
 
-[![Release](https://img.shields.io/badge/release-0.16.0-blue.svg)](https://github.com/esasmer-dou/java-rust-cache/releases/tag/v0.16.0)
-[![REST Line](https://img.shields.io/badge/rust--java--rest-4.16.0-green.svg)](https://github.com/esasmer-dou/rust-java-rest/releases/tag/v4.16.0)
+[![Release](https://img.shields.io/badge/release-0.17.0-blue.svg)](https://github.com/esasmer-dou/java-rust-cache/releases/tag/v0.17.0)
+[![REST Line](https://img.shields.io/badge/rust--java--rest-4.17.0-green.svg)](https://github.com/esasmer-dou/rust-java-rest/releases/tag/v4.17.0)
 [![Java](https://img.shields.io/badge/Java-21-orange.svg)](https://adoptium.net/)
 
 **A minimal, reflection-free Redis client for Java 21 powered by a Rust native I/O plane.**
@@ -16,8 +16,8 @@ No Jedis, Lettuce, Spring Data Redis, or Netty. Java owns cache policies, projec
 
 - **Split CQRS read/write planes:** Configure `access-mode=read-only` on APIs (no write pool created) and `access-mode=write-only` on scheduled materializers (no read pool or HTTP server created).
 - **Standalone, Sentinel, and Cluster:** Built-in master discovery, failover refresh, and `MOVED`/`ASK` slot routing.
-- **Versioned JSON snapshots & fenced publishing:** Atomic lock + fencing token + batched snapshot writes (`snapshot-batch-enabled=true` by default in `0.10.0`).
-- **Native snapshot HTTP transfer:** L1-backed replies `>= 64 KiB` write straight to the native HTTP buffer without a Java `byte[]` copy (`native-snapshot-enabled=true` by default in `0.10.0`).
+- **Versioned JSON snapshots & fenced publishing:** Atomic lock + fencing token + batched snapshot writes (`snapshot-batch-enabled=true` by default in `0.11.0`).
+- **Native snapshot HTTP transfer:** L1-backed replies `>= 64 KiB` write straight to the native HTTP buffer without a Java `byte[]` copy (`native-snapshot-enabled=true` by default in `0.11.0`).
 - **Bundled natives:** Linux x64 (GLIBC 2.17+), Linux ARM64, Windows x64, and macOS ARM64 binaries are packaged automatically.
 
 ---
@@ -26,7 +26,7 @@ No Jedis, Lettuce, Spring Data Redis, or Netty. Java owns cache policies, projec
 
 ### 1. Add Maven Dependency
 
-Recommended with `rust-java-platform-parent` (`4.16.0`):
+Recommended with `rust-java-platform-parent` (`4.17.0`):
 
 ```xml
 <!-- For a REST API that only reads prepared JSON -->
@@ -48,7 +48,7 @@ Or add the library directly:
 <dependency>
   <groupId>com.reactor</groupId>
   <artifactId>java-rust-cache</artifactId>
-  <version>0.16.0</version>
+  <version>0.17.0</version>
 </dependency>
 ```
 
@@ -172,5 +172,5 @@ env:
 ## Documentation & Samples
 
 - [Versioned L1 Cache Guide](docs/versioned-l1.md) · [Operations Guide](docs/functional-operations.md) · [Native Availability](docs/native-availability.md)
-- [Release Notes (v0.16.0)](docs/RELEASE_NOTES_v0.16.0.md) · [Changelog](CHANGELOG.md)
+- [Release Notes (v0.17.0)](docs/RELEASE_NOTES_v0.17.0.md) · [Changelog](CHANGELOG.md)
 - **Live Samples:** [rest-sample-cache-reader](https://github.com/esasmer-dou/rest-sample-cache-reader) · [rest-sample-cache-writer](https://github.com/esasmer-dou/rest-sample-cache-writer)

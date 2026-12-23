@@ -2,8 +2,8 @@
 
 [English](README.md) | [Türkçe](README.tr.md)
 
-[![Sürüm](https://img.shields.io/badge/release-0.16.0-blue.svg)](https://github.com/esasmer-dou/java-rust-cache/releases/tag/v0.16.0)
-[![REST Hattı](https://img.shields.io/badge/rust--java--rest-4.16.0-green.svg)](https://github.com/esasmer-dou/rust-java-rest/releases/tag/v4.16.0)
+[![Sürüm](https://img.shields.io/badge/release-0.17.0-blue.svg)](https://github.com/esasmer-dou/java-rust-cache/releases/tag/v0.17.0)
+[![REST Hattı](https://img.shields.io/badge/rust--java--rest-4.17.0-green.svg)](https://github.com/esasmer-dou/rust-java-rest/releases/tag/v4.17.0)
 [![Java](https://img.shields.io/badge/Java-21-orange.svg)](https://adoptium.net/)
 
 **Rust native I/O katmanı üzerine kurulu, reflection kullanmayan minimalist Java 21 Redis istemcisi.**
@@ -16,8 +16,8 @@ Jedis, Lettuce, Spring Data Redis veya Netty bağımlılığı yoktur. Önbellek
 
 - **Ayrı CQRS okuma/yazma düzlemleri:** API servislerinde `access-mode=read-only` (yazma havuzu açılmaz), zamanlanmış yazıcılarda `access-mode=write-only` (okuma havuzu veya HTTP sunucu açılmaz) kullanın.
 - **Standalone, Sentinel ve Cluster:** Otomatik primary keşfi, failover yenileme ve `MOVED`/`ASK` slot yönlendirmesi.
-- **Sürümlü JSON snapshot ve fenced yayın:** Atomik kilit + fencing token + toplu snapshot yazımı (`0.10.0`'da `snapshot-batch-enabled=true` varsayılan).
-- **Native snapshot HTTP aktarımı:** `>= 64 KiB` L1 yanıtları Java `byte[]` kopyası oluşturmadan doğrudan native HTTP tamponuna aktarılır (`0.10.0`'da `native-snapshot-enabled=true` varsayılan).
+- **Sürümlü JSON snapshot ve fenced yayın:** Atomik kilit + fencing token + toplu snapshot yazımı (`0.11.0`'da `snapshot-batch-enabled=true` varsayılan).
+- **Native snapshot HTTP aktarımı:** `>= 64 KiB` L1 yanıtları Java `byte[]` kopyası oluşturmadan doğrudan native HTTP tamponuna aktarılır (`0.11.0`'da `native-snapshot-enabled=true` varsayılan).
 - **Paketli native ikililer:** Linux x64 (GLIBC 2.17+), Linux ARM64, Windows x64 ve macOS ARM64 dosyaları JAR içinde otomatik gelir.
 
 ---
@@ -26,7 +26,7 @@ Jedis, Lettuce, Spring Data Redis veya Netty bağımlılığı yoktur. Önbellek
 
 ### 1. Maven Bağımlılığını Ekleyin
 
-`rust-java-platform-parent` (`4.16.0`) ile önerilen kurulum:
+`rust-java-platform-parent` (`4.17.0`) ile önerilen kurulum:
 
 ```xml
 <!-- Yalnızca hazır JSON okuyan REST API için -->
@@ -48,7 +48,7 @@ Veya doğrudan kütüphaneyi ekleyin:
 <dependency>
   <groupId>com.reactor</groupId>
   <artifactId>java-rust-cache</artifactId>
-  <version>0.16.0</version>
+  <version>0.17.0</version>
 </dependency>
 ```
 
@@ -172,5 +172,5 @@ env:
 ## Dokümantasyon ve Örnekler
 
 - [Sürümlü L1 Rehberi](docs/versioned-l1.tr.md) · [Operasyon Rehberi](docs/functional-operations.tr.md) · [Native Uyumluluk](docs/native-availability.tr.md)
-- [Sürüm Notları (v0.16.0)](docs/RELEASE_NOTES_v0.16.0.tr.md) · [Değişiklik Kaydı](CHANGELOG.tr.md)
+- [Sürüm Notları (v0.17.0)](docs/RELEASE_NOTES_v0.17.0.tr.md) · [Değişiklik Kaydı](CHANGELOG.tr.md)
 - **Çalışır Örnekler:** [rest-sample-cache-reader](https://github.com/esasmer-dou/rest-sample-cache-reader) · [rest-sample-cache-writer](https://github.com/esasmer-dou/rest-sample-cache-writer)
