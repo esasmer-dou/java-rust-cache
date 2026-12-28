@@ -13,6 +13,7 @@ public final class CacheLock implements AutoCloseable {
     private final String key;
     private final String ownerToken;
     private final Consumer<CacheLock> closeListener;
+    private final RustCacheLocks ownerLocks;
     private volatile boolean closed;
     private volatile boolean lost;
     private long snapshotFence;
@@ -26,6 +27,20 @@ public final class CacheLock implements AutoCloseable {
         this.key = Objects.requireNonNull(key, "key");
         this.ownerToken = Objects.requireNonNull(ownerToken, "ownerToken");
         this.closeListener = Objects.requireNonNull(closeListener, "closeListener");
+        this.ownerLocks = null;
+    }
+
+    CacheLock(RustCache cache, String key, String ownerToken, RustCacheLocks ownerLocks) {
+        this.cache = Objects.requireNonNull(cache, "cache");
+        this.key = Objects.requireNonNull(key, "key");
+        this.ownerToken = Objects.requireNonNull(ownerToken, "ownerToken");
+        this.closeListener = null;
+        this.ownerLocks = Objects.requireNonNull(ownerLocks, "ownerLocks");
+    }
+
+    private void notifyClosed() {
+        if (ownerLocks != null) ownerLocks.removeActiveLock(this);
+        else closeListener.accept(this);
     }
 
     public synchronized boolean renew(long ttlMillis) {
@@ -167,7 +182,7 @@ public final class CacheLock implements AutoCloseable {
         }
         snapshotCommitted = true;
         closed = true;
-        closeListener.accept(this);
+        notifyClosed();
         return written;
     }
 
@@ -181,7 +196,7 @@ public final class CacheLock implements AutoCloseable {
                 try {
                     cache.releaseLock(key, ownerToken);
                 } finally {
-                    closeListener.accept(this);
+                    notifyClosed();
                 }
             }
         }

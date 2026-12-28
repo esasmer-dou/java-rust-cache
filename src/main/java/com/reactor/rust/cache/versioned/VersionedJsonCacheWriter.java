@@ -2,8 +2,8 @@ package com.reactor.rust.cache.versioned;
 
 import com.reactor.rust.cache.core.RustCache;
 import com.reactor.rust.cache.lock.CacheLock;
+import com.reactor.rust.cache.lock.RustCacheLocks;
 
-import java.time.Instant;
 import java.util.Objects;
 
 public final class VersionedJsonCacheWriter {
@@ -49,13 +49,37 @@ public final class VersionedJsonCacheWriter {
             long dataTtlMillis,
             SnapshotCallback callback) {
         Objects.requireNonNull(callback, "callback");
-        SnapshotResult[] result = new SnapshotResult[1];
+        LockedSnapshotRefresh task = new LockedSnapshotRefresh(this, dataTtlMillis, callback, lockTtlMillis);
         boolean ran = cache.locks().runSnapshotChecked(
                 lockName,
                 lockTtlMillis,
                 fenceKey(),
-                lock -> result[0] = refreshSnapshot(dataTtlMillis, callback, lock, lockTtlMillis));
-        return ran ? result[0] : SnapshotResult.skippedResult();
+                task);
+        return ran ? task.result : SnapshotResult.skippedResult();
+    }
+
+    private static final class LockedSnapshotRefresh implements RustCacheLocks.ThrowingLockRunnable {
+        private final VersionedJsonCacheWriter writer;
+        private final long dataTtlMillis;
+        private final SnapshotCallback callback;
+        private final long lockTtlMillis;
+        SnapshotResult result;
+
+        private LockedSnapshotRefresh(
+                VersionedJsonCacheWriter writer,
+                long dataTtlMillis,
+                SnapshotCallback callback,
+                long lockTtlMillis) {
+            this.writer = writer;
+            this.dataTtlMillis = dataTtlMillis;
+            this.callback = callback;
+            this.lockTtlMillis = lockTtlMillis;
+        }
+
+        @Override
+        public void run(CacheLock lock) throws Exception {
+            this.result = writer.refreshSnapshot(dataTtlMillis, callback, lock, lockTtlMillis);
+        }
     }
 
     public SnapshotResult refreshSnapshot(long dataTtlMillis, SnapshotCallback callback) throws Exception {
@@ -110,7 +134,7 @@ public final class VersionedJsonCacheWriter {
     }
 
     private static String newVersion(long fencingToken) {
-        return Instant.now().toEpochMilli() + "-" + fencingToken;
+        return System.currentTimeMillis() + "-" + fencingToken;
     }
 
     @FunctionalInterface

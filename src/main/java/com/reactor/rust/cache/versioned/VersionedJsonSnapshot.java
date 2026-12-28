@@ -337,7 +337,7 @@ public final class VersionedJsonSnapshot implements AutoCloseable {
         }
         if (lock != null && lock.snapshotFence() > 0) {
             int tail = lock.commitSnapshot(VersionedJsonKeys.currentKey(namespace), fencingToken,
-                    version, dataTtlMillis, keys.toArray(String[]::new), values.toArray(byte[][]::new));
+                    version, dataTtlMillis, keys.toArray(new String[0]), values.toArray(new byte[0][]));
             keys.clear();
             values.clear();
             batchBytes = 0;
@@ -425,8 +425,8 @@ public final class VersionedJsonSnapshot implements AutoCloseable {
         if (keys.isEmpty()) {
             return;
         }
-        String[] keyArray = keys.toArray(String[]::new);
-        byte[][] valueArray = values.toArray(byte[][]::new);
+        String[] keyArray = keys.toArray(new String[0]);
+        byte[][] valueArray = values.toArray(new byte[0][]);
         written += cache.setManyBytes(keyArray, valueArray, dataTtlMillis);
         keys.clear();
         values.clear();

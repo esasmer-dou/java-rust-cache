@@ -53,28 +53,43 @@ public final class VersionedJsonProjectionMaterializer {
             throw new IllegalArgumentException("Projection is not configured: " + projection);
         }
         ProjectionWriter writer = writers.get(projection);
-        SnapshotResult[] result = new SnapshotResult[1];
-        boolean published;
-        if (snapshotBatch) {
-            published = cache.locks().runSnapshotChecked(lockName, lockTtlMillis, target.writer().fenceKey(), lock -> {
-                ProjectionTarget scoped = new ProjectionTarget(target.name(), target.namespace(), target.ttlMillis(),
-                        target.writer().withLease(lock));
-                result[0] = writer.write(scoped);
-            });
-        } else {
-            published = cache.locks().runOnceChecked(lockName, lockTtlMillis, lock -> {
-                result[0] = writer.write(target);
-                lock.ensureValid();
-            });
-        }
+        MaterializeTask task = new MaterializeTask(target, writer, snapshotBatch);
+        boolean published = snapshotBatch
+                ? cache.locks().runSnapshotChecked(lockName, lockTtlMillis, target.writer().fenceKey(), task)
+                : cache.locks().runOnceChecked(lockName, lockTtlMillis, task);
         if (!published) {
             return ProjectionRefreshResult.skipped(projection);
         }
-        SnapshotResult snapshot = result[0];
+        SnapshotResult snapshot = task.result;
         if (snapshot == null) {
             throw new IllegalStateException("Projection writer returned no snapshot result: " + projection);
         }
         return ProjectionRefreshResult.published(projection, snapshot.version(), snapshot.writtenKeys());
+    }
+
+    private static final class MaterializeTask implements com.reactor.rust.cache.lock.RustCacheLocks.ThrowingLockRunnable {
+        private final ProjectionTarget target;
+        private final ProjectionWriter writer;
+        private final boolean snapshotBatch;
+        SnapshotResult result;
+
+        private MaterializeTask(ProjectionTarget target, ProjectionWriter writer, boolean snapshotBatch) {
+            this.target = target;
+            this.writer = writer;
+            this.snapshotBatch = snapshotBatch;
+        }
+
+        @Override
+        public void run(com.reactor.rust.cache.lock.CacheLock lock) throws Exception {
+            if (snapshotBatch) {
+                ProjectionTarget scoped = new ProjectionTarget(target.name(), target.namespace(), target.ttlMillis(),
+                        target.writer().withLease(lock));
+                result = writer.write(scoped);
+            } else {
+                result = writer.write(target);
+                lock.ensureValid();
+            }
+        }
     }
 
     public Set<String> projectionNames() {

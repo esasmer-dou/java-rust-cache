@@ -62,7 +62,19 @@ public final class L1VersionedJsonCacheReader implements AutoCloseable {
     public static L1VersionedJsonCacheReader create(RustCache cache, String namespace, long versionCacheMillis,
                                                    CacheFreshness freshness, VersionedL1Cache.Options options) {
         return new L1VersionedJsonCacheReader(VersionedRedisSource.nativeSource(Objects.requireNonNull(cache, "cache")),
-                namespace, versionCacheMillis, freshness, options, Clock.systemUTC());
+                namespace, versionCacheMillis, freshness, options);
+    }
+
+    private L1VersionedJsonCacheReader(VersionedRedisSource source, String namespace, long versionCacheMillis,
+                                       CacheFreshness freshness, VersionedL1Cache.Options options) {
+        this.source = Objects.requireNonNull(source, "source");
+        this.namespace = VersionedJsonKeys.normalizeNamespace(namespace);
+        versionKey = VersionedJsonKeys.currentKey(this.namespace);
+        this.versionCacheMillis = VersionedJsonKeys.requireVersionCacheMillis(versionCacheMillis);
+        this.freshness = Objects.requireNonNull(freshness, "freshness");
+        this.clock = null;
+        this.systemClock = true;
+        l1 = new VersionedL1Cache(options);
     }
 
     L1VersionedJsonCacheReader(VersionedRedisSource source, String namespace, long versionCacheMillis,
@@ -73,7 +85,7 @@ public final class L1VersionedJsonCacheReader implements AutoCloseable {
         this.versionCacheMillis = VersionedJsonKeys.requireVersionCacheMillis(versionCacheMillis);
         this.freshness = Objects.requireNonNull(freshness, "freshness");
         this.clock = Objects.requireNonNull(clock, "clock");
-        this.systemClock = clock.equals(Clock.systemUTC());
+        this.systemClock = false;
         l1 = new VersionedL1Cache(options);
     }
 
@@ -334,9 +346,15 @@ public final class L1VersionedJsonCacheReader implements AutoCloseable {
 
     /** Invalidates data in O(1) as well as forcing the next pointer refresh. */
     public void invalidateVersionCache() {
-        Version invalidated = version.updateAndGet(old -> old == CLOSED ? CLOSED
-                : new Version(null, nextEpoch(old.epoch()), new Object(), 0, 0, 0, null, null, null));
-        if (invalidated != CLOSED) l1.advanceEpoch(invalidated.epoch());
+        for (;;) {
+            Version old = version.get();
+            if (old == CLOSED) return;
+            Version next = new Version(null, nextEpoch(old.epoch()), new Object(), 0, 0, 0, null, null, null);
+            if (version.compareAndSet(old, next)) {
+                l1.advanceEpoch(next.epoch());
+                return;
+            }
+        }
     }
 
     /** Does not close the supplied Redis client. Borrowed payloads remain valid until their owner closes the lease. */

@@ -11,6 +11,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -19,8 +20,11 @@ import java.util.concurrent.atomic.AtomicReference;
 
 public final class ProjectionRefreshScheduler implements AutoCloseable {
 
-    private static final System.Logger LOG = System.getLogger(ProjectionRefreshScheduler.class.getName());
     private static final AtomicInteger THREAD_SEQUENCE = new AtomicInteger();
+
+    private static final class LogHolder {
+        private static final System.Logger LOG = System.getLogger(ProjectionRefreshScheduler.class.getName());
+    }
 
     private final List<ProjectionSchedule> schedules;
     private final ProjectionRefresher refresher;
@@ -38,7 +42,11 @@ public final class ProjectionRefreshScheduler implements AutoCloseable {
     private final AtomicBoolean closed = new AtomicBoolean();
 
     private ProjectionRefreshScheduler(Builder builder) {
-        this.schedules = builder.settings.stream().map(ProjectionSchedule::from).toList();
+        List<ProjectionSchedule> built = new ArrayList<>(builder.settings.size());
+        for (int i = 0; i < builder.settings.size(); i++) {
+            built.add(ProjectionSchedule.from(builder.settings.get(i)));
+        }
+        this.schedules = List.copyOf(built);
         this.refresher = Objects.requireNonNull(builder.refresher, "refresher");
         this.observer = Objects.requireNonNull(builder.observer, "observer");
         this.runOnce = builder.runOnce;
@@ -50,17 +58,9 @@ public final class ProjectionRefreshScheduler implements AutoCloseable {
             runtimeStates.put(schedule.projection(), new ProjectionRuntimeState(schedule.projection()));
         }
         int threads = boundedThreads(builder.schedulerThreads, schedules.size());
-        String prefix = builder.threadNamePrefix;
-        this.executor = Executors.newScheduledThreadPool(threads, task -> {
-            Thread thread = new Thread(
-                    null,
-                    task,
-                    prefix + "-" + THREAD_SEQUENCE.incrementAndGet(),
-                    builder.schedulerThreadStackBytes,
-                    false);
-            thread.setDaemon(false);
-            return thread;
-        });
+        this.executor = Executors.newScheduledThreadPool(
+                threads,
+                new SchedulerThreadFactory(builder.threadNamePrefix, builder.schedulerThreadStackBytes));
     }
 
     public static Builder builder() {
@@ -77,7 +77,7 @@ public final class ProjectionRefreshScheduler implements AutoCloseable {
         logConfigurationWarnings("startup");
         if (runOnce) {
             for (ProjectionSchedule schedule : schedules) {
-                executor.schedule(() -> safeRefresh(schedule), schedule.initialDelayMillis(), TimeUnit.MILLISECONDS);
+                executor.schedule(new RefreshTask(this, schedule), schedule.initialDelayMillis(), TimeUnit.MILLISECONDS);
             }
             return;
         }
@@ -87,7 +87,7 @@ public final class ProjectionRefreshScheduler implements AutoCloseable {
                 new AnchoredRefresh(schedule, origin).schedule();
             } else {
                 executor.scheduleWithFixedDelay(
-                    () -> safeRefresh(schedule),
+                    new RefreshTask(this, schedule),
                     schedule.initialDelayMillis(),
                     schedule.intervalMillis(),
                     TimeUnit.MILLISECONDS);
@@ -165,9 +165,11 @@ public final class ProjectionRefreshScheduler implements AutoCloseable {
     }
 
     public List<ProjectionStatus> statuses() {
-        return schedules.stream()
-                .map(schedule -> runtimeStates.get(schedule.projection()).snapshot())
-                .toList();
+        List<ProjectionStatus> out = new ArrayList<>(schedules.size());
+        for (int i = 0; i < schedules.size(); i++) {
+            out.add(runtimeStates.get(schedules.get(i).projection()).snapshot());
+        }
+        return List.copyOf(out);
     }
 
     @Override
@@ -199,24 +201,37 @@ public final class ProjectionRefreshScheduler implements AutoCloseable {
                     schedule.lockTtlMillis());
             if (result.skippedLocked()) {
                 state.skipped();
-                notifyObserver(
-                        () -> observer.onSkipped(result, schedule.lockName()),
-                        "skipped",
-                        schedule.projection());
+                try {
+                    observer.onSkipped(result, schedule.lockName());
+                } catch (RuntimeException observerFailure) {
+                    logObserverFailure(observerFailure, "skipped", schedule.projection());
+                }
             } else {
                 state.succeeded(result);
-                notifyObserver(() -> observer.onPublished(result), "published", schedule.projection());
+                try {
+                    observer.onPublished(result);
+                } catch (RuntimeException observerFailure) {
+                    logObserverFailure(observerFailure, "published", schedule.projection());
+                }
             }
         } catch (Exception error) {
             failure = error;
             state.failed(error);
-            notifyObserver(() -> observer.onFailure(schedule.projection(), error), "failure", schedule.projection());
+            try {
+                observer.onFailure(schedule.projection(), error);
+            } catch (RuntimeException observerFailure) {
+                logObserverFailure(observerFailure, "failure", schedule.projection());
+            }
         } catch (Error error) {
             // Record fatal JVM failures for readiness/diagnostics, but never turn them into a
             // recoverable scheduler outcome. The executor must observe the Error.
             failure = error;
             state.failed(error);
-            notifyObserver(() -> observer.onFailure(schedule.projection(), error), "fatal failure", schedule.projection());
+            try {
+                observer.onFailure(schedule.projection(), error);
+            } catch (RuntimeException observerFailure) {
+                logObserverFailure(observerFailure, "fatal failure", schedule.projection());
+            }
             throw error;
         } finally {
             state.finish();
@@ -237,23 +252,57 @@ public final class ProjectionRefreshScheduler implements AutoCloseable {
 
     private void logConfigurationWarnings(ProjectionSchedule schedule, String phase) {
         for (String warning : schedule.warnings()) {
-            notifyObserver(
-                    () -> observer.onConfigurationWarning(warning, phase),
-                    "configuration warning",
-                    schedule.projection());
+            try {
+                observer.onConfigurationWarning(warning, phase);
+            } catch (RuntimeException observerFailure) {
+                logObserverFailure(observerFailure, "configuration warning", schedule.projection());
+            }
         }
     }
 
-    private static void notifyObserver(Runnable callback, String event, String projection) {
-        try {
-            callback.run();
-        } catch (RuntimeException observerFailure) {
-            LOG.log(
-                    System.Logger.Level.WARNING,
-                    "Cache projection observer failed for {0} during {1}: {2}",
-                    projection,
-                    event,
-                    observerFailure.toString());
+    private static void logObserverFailure(RuntimeException observerFailure, String event, String projection) {
+        LogHolder.LOG.log(
+                System.Logger.Level.WARNING,
+                "Cache projection observer failed for {0} during {1}: {2}",
+                projection,
+                event,
+                observerFailure.toString());
+    }
+
+    private static final class SchedulerThreadFactory implements ThreadFactory {
+        private final String prefix;
+        private final long stackBytes;
+
+        private SchedulerThreadFactory(String prefix, long stackBytes) {
+            this.prefix = prefix;
+            this.stackBytes = stackBytes;
+        }
+
+        @Override
+        public Thread newThread(Runnable task) {
+            Thread thread = new Thread(
+                    null,
+                    task,
+                    prefix + "-" + THREAD_SEQUENCE.incrementAndGet(),
+                    stackBytes,
+                    false);
+            thread.setDaemon(false);
+            return thread;
+        }
+    }
+
+    private static final class RefreshTask implements Runnable {
+        private final ProjectionRefreshScheduler scheduler;
+        private final ProjectionSchedule schedule;
+
+        private RefreshTask(ProjectionRefreshScheduler scheduler, ProjectionSchedule schedule) {
+            this.scheduler = scheduler;
+            this.schedule = schedule;
+        }
+
+        @Override
+        public void run() {
+            scheduler.safeRefresh(schedule);
         }
     }
 
@@ -264,13 +313,35 @@ public final class ProjectionRefreshScheduler implements AutoCloseable {
         return Math.max(1, Math.min(configured, Math.max(1, projectionCount)));
     }
 
-    private record ProjectionSchedule(
-            String projection,
-            long initialDelayMillis,
-            long intervalMillis,
-            String lockName,
-            long lockTtlMillis,
-            List<String> warnings) {
+    private static final class ProjectionSchedule {
+        private final String projection;
+        private final long initialDelayMillis;
+        private final long intervalMillis;
+        private final String lockName;
+        private final long lockTtlMillis;
+        private final List<String> warnings;
+
+        private ProjectionSchedule(
+                String projection,
+                long initialDelayMillis,
+                long intervalMillis,
+                String lockName,
+                long lockTtlMillis,
+                List<String> warnings) {
+            this.projection = projection;
+            this.initialDelayMillis = initialDelayMillis;
+            this.intervalMillis = intervalMillis;
+            this.lockName = lockName;
+            this.lockTtlMillis = lockTtlMillis;
+            this.warnings = warnings;
+        }
+
+        String projection() { return projection; }
+        long initialDelayMillis() { return initialDelayMillis; }
+        long intervalMillis() { return intervalMillis; }
+        String lockName() { return lockName; }
+        long lockTtlMillis() { return lockTtlMillis; }
+        List<String> warnings() { return warnings; }
 
         static ProjectionSchedule from(CacheWriterProjectionSettings settings) {
             return new ProjectionSchedule(

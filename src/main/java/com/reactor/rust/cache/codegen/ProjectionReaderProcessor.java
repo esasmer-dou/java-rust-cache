@@ -198,14 +198,14 @@ public final class ProjectionReaderProcessor extends AbstractProcessor {
             var meta = annotation(method, META_READ);
             var indexed = annotation(method, INDEX_READ);
             if (id != null) {
-                out.write("        this.bound" + index + " = readers.bind((java.util.function.Supplier<String>) () -> \""
+                out.write("        this.bound" + index + " = readers.bind(\""
                         + escape(value(id, "projection")) + "\");\n");
             } else if (meta != null) {
-                out.write("        this.bound" + index + " = readers.bind((java.util.function.Supplier<String>) () -> \""
+                out.write("        this.bound" + index + " = readers.bind(\""
                         + escape(value(meta, "projection")) + "\");\n");
             } else if (indexed != null) {
-                out.write("        this.bound" + index + " = readers.bind((java.util.function.Supplier<String>) () -> \""
-                        + escape(value(indexed, "projection")) + "\").bind((java.util.function.Supplier<String>) () -> \""
+                out.write("        this.bound" + index + " = readers.bind(\""
+                        + escape(value(indexed, "projection")) + "\").bind(\""
                         + escape(value(indexed, "index")) + "\");\n");
             }
         }

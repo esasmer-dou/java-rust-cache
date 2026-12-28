@@ -329,7 +329,10 @@ public final class ProjectionWriterApplication {
 
     public static final class RunningWriter implements AutoCloseable {
 
-        private static final System.Logger LOG = System.getLogger(RunningWriter.class.getName());
+        private static final class LogHolder {
+            private static final System.Logger LOG = System.getLogger(RunningWriter.class.getName());
+        }
+
         private final ProjectionRefreshScheduler scheduler;
         private final List<AutoCloseable> resources;
         private final CountDownLatch stopped = new CountDownLatch(1);
@@ -343,7 +346,20 @@ public final class ProjectionWriterApplication {
                 List<AutoCloseable> resources) {
             this.scheduler = scheduler;
             this.resources = resources;
-            this.shutdownHook = new Thread(() -> shutdown(false), shutdownThreadName);
+            this.shutdownHook = new Thread(new ShutdownTask(this), shutdownThreadName);
+        }
+
+        private static final class ShutdownTask implements Runnable {
+            private final RunningWriter owner;
+
+            private ShutdownTask(RunningWriter owner) {
+                this.owner = owner;
+            }
+
+            @Override
+            public void run() {
+                owner.shutdown(false);
+            }
         }
 
         private static RunningWriter create(
@@ -413,7 +429,7 @@ public final class ProjectionWriterApplication {
             try {
                 resource.close();
             } catch (Exception | LinkageError failure) {
-                LOG.log(System.Logger.Level.ERROR, "Projection writer " + name + " close failed", failure);
+                LogHolder.LOG.log(System.Logger.Level.ERROR, "Projection writer " + name + " close failed", failure);
             }
         }
     }

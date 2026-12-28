@@ -20,7 +20,20 @@ public final class NativeRedisBridge {
     private static final int REDIS_FENCED_PUBLISH_ABI_VERSION = 4;
     private static final int REDIS_ASYNC_GET_ABI_VERSION = 5;
     private static final int REDIS_ACCESS_MODE_ABI_VERSION = 6;
-    private static final PendingNativeCacheOperations PENDING = new PendingNativeCacheOperations();
+    private static volatile PendingNativeCacheOperations pending;
+
+    private static PendingNativeCacheOperations pendingOps() {
+        PendingNativeCacheOperations current = pending;
+        if (current != null) return current;
+        synchronized (NativeRedisBridge.class) {
+            current = pending;
+            if (current == null) {
+                current = new PendingNativeCacheOperations();
+                pending = current;
+            }
+            return current;
+        }
+    }
 
     private NativeRedisBridge() {}
 
@@ -190,20 +203,21 @@ public final class NativeRedisBridge {
             String key,
             int timeoutMs) {
         requireAsyncAbi();
-        PendingNativeCacheOperations.PendingFuture<byte[]> future = PENDING.beginFuture(clientId);
+        PendingNativeCacheOperations ops = pendingOps();
+        PendingNativeCacheOperations.PendingFuture<byte[]> future = ops.beginFuture(clientId);
         try {
             boolean accepted = nativeGetAsync(clientId, key, future.callbackId);
             if (accepted) {
-                PENDING.accepted(future, timeoutMs);
+                ops.accepted(future, timeoutMs);
             } else {
-                PENDING.rejected(
+                ops.rejected(
                         future.callbackId,
                         future,
                         "Native Redis async read admission rejected the call"
                 );
             }
         } catch (RuntimeException | LinkageError error) {
-            PENDING.rejected(future.callbackId, future, error);
+            ops.rejected(future.callbackId, future, error);
         }
         return future;
     }
@@ -213,20 +227,21 @@ public final class NativeRedisBridge {
             String key,
             int timeoutMs) {
         requireAsyncAbi();
-        PendingNativeCacheOperations.PendingFuture<NativeCacheResponseHandle> future = PENDING.beginFuture(clientId);
+        PendingNativeCacheOperations ops = pendingOps();
+        PendingNativeCacheOperations.PendingFuture<NativeCacheResponseHandle> future = ops.beginFuture(clientId);
         try {
             boolean accepted = nativeGetNativeJsonAsync(clientId, key, future.callbackId);
             if (accepted) {
-                PENDING.accepted(future, timeoutMs);
+                ops.accepted(future, timeoutMs);
             } else {
-                PENDING.rejected(
+                ops.rejected(
                         future.callbackId,
                         future,
                         "Native Redis async read admission rejected the call"
                 );
             }
         } catch (RuntimeException | LinkageError error) {
-            PENDING.rejected(future.callbackId, future, error);
+            ops.rejected(future.callbackId, future, error);
         }
         return future;
     }
@@ -501,7 +516,8 @@ public final class NativeRedisBridge {
         try {
             nativeCloseClient(clientId);
         } finally {
-            PENDING.closeClient(clientId);
+            PendingNativeCacheOperations ops = pending;
+            if (ops != null) ops.closeClient(clientId);
         }
     }
 
@@ -534,18 +550,21 @@ public final class NativeRedisBridge {
             long callbackId,
             byte[] value,
             String errorMessage) {
-        return PENDING.completeBytes(callbackId, value, errorMessage);
+        PendingNativeCacheOperations ops = pending;
+        return ops != null && ops.completeBytes(callbackId, value, errorMessage);
     }
 
     private static boolean completeNativeJsonGetAsync(
             long callbackId,
             int nativeId,
             String errorMessage) {
-        return PENDING.completeNativeJson(callbackId, nativeId, errorMessage);
+        PendingNativeCacheOperations ops = pending;
+        return ops != null && ops.completeNativeJson(callbackId, nativeId, errorMessage);
     }
 
     static int pendingCountForTest() {
-        return PENDING.size();
+        PendingNativeCacheOperations ops = pending;
+        return ops == null ? 0 : ops.size();
     }
 
     private static void loadNativeLibrary() {

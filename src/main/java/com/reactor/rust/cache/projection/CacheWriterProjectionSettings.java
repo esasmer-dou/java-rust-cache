@@ -34,9 +34,12 @@ public record CacheWriterProjectionSettings(
                 "30000",
                 true,
                 globalWarnings);
-        return projectionNames(properties, rootPrefix).stream()
-                .map(projection -> resolve(properties, rootPrefix, projection, ttlSafetyMarginMillis, globalWarnings))
-                .toList();
+        List<String> names = projectionNames(properties, rootPrefix);
+        List<CacheWriterProjectionSettings> resolved = new ArrayList<>(names.size());
+        for (int i = 0; i < names.size(); i++) {
+            resolved.add(resolve(properties, rootPrefix, names.get(i), ttlSafetyMarginMillis, globalWarnings));
+        }
+        return List.copyOf(resolved);
     }
 
     private static CacheWriterProjectionSettings resolve(
@@ -231,5 +234,19 @@ public record CacheWriterProjectionSettings(
         return value != null && !value.isBlank();
     }
 
-    private record ValueCandidate(String key, String source, String value) {}
+    private static final class ValueCandidate {
+        private final String key;
+        private final String source;
+        private final String value;
+
+        private ValueCandidate(String key, String source, String value) {
+            this.key = key;
+            this.source = source;
+            this.value = value;
+        }
+
+        private String key() { return key; }
+        private String source() { return source; }
+        private String value() { return value; }
+    }
 }

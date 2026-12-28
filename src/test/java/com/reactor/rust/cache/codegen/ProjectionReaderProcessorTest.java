@@ -72,8 +72,9 @@ class ProjectionReaderProcessorTest {
         String output = Files.readString(
                 generated.resolve("generated/fixture/CustomerCacheReader.java"),
                 StandardCharsets.UTF_8);
-        assertTrue(output.contains("() -> \"detail\")"));
-        assertTrue(output.contains("() -> \"segment\")"));
+        assertTrue(output.contains("readers.bind(\"detail\")"));
+        assertTrue(output.contains("readers.bind(\"segment\").bind(\"segment\")"));
+        assertFalse(output.contains("->"));
         assertTrue(output.contains("CacheReadResult meta()"));
         assertFalse(output.contains("readerKind()"));
         assertTrue(output.contains("String normalizedKey = segment == null ? null : segment.trim()"));

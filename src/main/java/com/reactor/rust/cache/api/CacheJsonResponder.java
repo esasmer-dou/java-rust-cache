@@ -17,7 +17,25 @@ public interface CacheJsonResponder {
     /** Captures the immutable policy and selects the implementation once, not on each response. */
     static CacheJsonResponder create(CacheResponsePolicy policy, boolean markStaleHits) {
         Objects.requireNonNull(policy, "policy");
-        return markStaleHits ? result -> markedJson(result, policy) : result -> CacheResponses.json(result, policy);
+        return new PolicyResponder(policy, markStaleHits);
+    }
+
+    final class PolicyResponder implements CacheJsonResponder {
+        private final CacheResponsePolicy policy;
+        private final boolean markStaleHits;
+
+        private PolicyResponder(CacheResponsePolicy policy, boolean markStaleHits) {
+            this.policy = policy;
+            this.markStaleHits = markStaleHits;
+        }
+
+        @Override
+        public ResponseEntity<RawResponse> json(CacheReadResult result) {
+            ResponseEntity<RawResponse> response = CacheResponses.json(result, policy);
+            return markStaleHits && result.status() == CacheReadResult.Status.STALE_HIT
+                    ? response.header("X-Cache-Stale", "true")
+                    : response;
+        }
     }
 
     /** Reads only the explicit source, once. Absent/blank is false; otherwise true or false is required. */

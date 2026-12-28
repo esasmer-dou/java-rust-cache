@@ -71,14 +71,16 @@ public final class ConfiguredJsonProjectionReaders implements AutoCloseable {
         }
     }
 
-    private static final Reader MISSING = new Reader() {
-        public CacheReadResult getById(long id) { return CacheReadResult.cacheNotReady(); }
-        public CacheReadResult getIndex(String name, String value) { return CacheReadResult.cacheNotReady(); }
-        public CacheReadResult getMeta() { return CacheReadResult.cacheNotReady(); }
-        public CompletableFuture<CacheReadResult> getByIdAsync(long id) { return CompletableFuture.completedFuture(CacheReadResult.cacheNotReady()); }
-        public CompletableFuture<CacheReadResult> getIndexAsync(String name, String value) { return getByIdAsync(0); }
-        public CompletableFuture<CacheReadResult> getMetaAsync() { return getByIdAsync(0); }
-    };
+    private static final class MissingHolder {
+        private static final Reader INSTANCE = new Reader() {
+            public CacheReadResult getById(long id) { return CacheReadResult.cacheNotReady(); }
+            public CacheReadResult getIndex(String name, String value) { return CacheReadResult.cacheNotReady(); }
+            public CacheReadResult getMeta() { return CacheReadResult.cacheNotReady(); }
+            public CompletableFuture<CacheReadResult> getByIdAsync(long id) { return CompletableFuture.completedFuture(CacheReadResult.cacheNotReady()); }
+            public CompletableFuture<CacheReadResult> getIndexAsync(String name, String value) { return getByIdAsync(0); }
+            public CompletableFuture<CacheReadResult> getMetaAsync() { return getByIdAsync(0); }
+        };
+    }
 
     private final Map<String, Reader> readers;
 
@@ -108,9 +110,14 @@ public final class ConfiguredJsonProjectionReaders implements AutoCloseable {
         }
     }
 
-    public BoundProjection bind(Supplier<String> projection) {
+    public BoundProjection bind(String projection) {
         String name = requireText(projection);
-        return new BoundProjection(readers.getOrDefault(name, MISSING));
+        Reader found = readers.get(name);
+        return new BoundProjection(found != null ? found : MissingHolder.INSTANCE);
+    }
+
+    public BoundProjection bind(Supplier<String> projection) {
+        return bind(requireText(projection));
     }
 
     /** Metrics are assembled only when the metrics endpoint is called, not on data reads. */
@@ -168,6 +175,10 @@ public final class ConfiguredJsonProjectionReaders implements AutoCloseable {
         }
         public CacheReadSnapshot snapshotById(long id) { return reader.snapshotById(id); }
         public CacheReadSnapshot snapshotMeta() { return reader.snapshotMeta(); }
+        public BoundIndex bind(String index) {
+            return new BoundIndex(reader, remote, requireText(index));
+        }
+
         public BoundIndex bind(Supplier<String> index) {
             return new BoundIndex(reader, remote, requireText(index));
         }
@@ -199,9 +210,12 @@ public final class ConfiguredJsonProjectionReaders implements AutoCloseable {
         }
     }
 
-    private static String requireText(Supplier<String> value) {
-        String text = Objects.requireNonNull(value, "name").get();
+    private static String requireText(String text) {
         if (text == null || text.isBlank()) throw new IllegalArgumentException("Projection/index name must not be blank");
         return text;
+    }
+
+    private static String requireText(Supplier<String> value) {
+        return requireText(Objects.requireNonNull(value, "name").get());
     }
 }

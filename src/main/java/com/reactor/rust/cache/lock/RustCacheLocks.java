@@ -1,16 +1,17 @@
 package com.reactor.rust.cache.lock;
 
-import com.reactor.rust.cache.core.RustCache;
 import com.reactor.rust.cache.core.RedisCacheException;
+import com.reactor.rust.cache.core.RustCache;
 import com.reactor.rust.cache.internal.nativebridge.NativeRedisBridge;
 
-import java.security.SecureRandom;
-import java.util.HexFormat;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.IOException;
 import java.util.Objects;
-import java.util.concurrent.ScheduledFuture;
-import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -20,14 +21,16 @@ import java.util.concurrent.atomic.AtomicLong;
 public final class RustCacheLocks implements AutoCloseable {
 
     private static final AtomicInteger THREAD_SEQUENCE = new AtomicInteger();
+    private static final ThreadFactory RENEWAL_THREAD_FACTORY = new RenewalThreadFactory();
     public static final String NATIVE_RENEWAL_PROPERTY = "reactor.cache.lock.native-renewal";
 
     private final RustCache cache;
-    private final ScheduledThreadPoolExecutor renewalExecutor;
     private final boolean nativeRenewal;
     private final Set<CacheLock> activeLocks = ConcurrentHashMap.newKeySet();
     private final AtomicBoolean closed = new AtomicBoolean();
     private final AtomicLong renewalSchedules = new AtomicLong();
+    private final Runnable sharedRenewTask = new SharedRenewTask(this);
+    private volatile ScheduledThreadPoolExecutor renewalExecutor;
     private ScheduledFuture<?> sharedRenewal;
     private long sharedIntervalMillis = Long.MAX_VALUE;
 
@@ -38,21 +41,20 @@ public final class RustCacheLocks implements AutoCloseable {
     RustCacheLocks(RustCache cache, boolean nativeRenewal) {
         this.cache = Objects.requireNonNull(cache, "cache");
         this.nativeRenewal = nativeRenewal;
-        ThreadFactory factory = task -> {
-            Thread thread = new Thread(
-                    null,
-                    task,
-                    "java-rust-cache-lock-renewer-" + THREAD_SEQUENCE.incrementAndGet(),
-                    256L * 1024L);
-            thread.setDaemon(true);
-            return thread;
-        };
-        this.renewalExecutor = new ScheduledThreadPoolExecutor(1, factory);
-        this.renewalExecutor.setKeepAliveTime(30, TimeUnit.SECONDS);
-        this.renewalExecutor.allowCoreThreadTimeOut(true);
-        this.renewalExecutor.setRemoveOnCancelPolicy(true);
-        this.renewalExecutor.setExecuteExistingDelayedTasksAfterShutdownPolicy(false);
-        this.renewalExecutor.setContinueExistingPeriodicTasksAfterShutdownPolicy(false);
+    }
+
+    private synchronized ScheduledThreadPoolExecutor ensureRenewalExecutor() {
+        ScheduledThreadPoolExecutor exec = renewalExecutor;
+        if (exec == null) {
+            exec = new ScheduledThreadPoolExecutor(1, RENEWAL_THREAD_FACTORY);
+            exec.setKeepAliveTime(30, TimeUnit.SECONDS);
+            exec.allowCoreThreadTimeOut(true);
+            exec.setRemoveOnCancelPolicy(true);
+            exec.setExecuteExistingDelayedTasksAfterShutdownPolicy(false);
+            exec.setContinueExistingPeriodicTasksAfterShutdownPolicy(false);
+            renewalExecutor = exec;
+        }
+        return exec;
     }
 
     static boolean nativeRenewalEnabled(String configured) {
@@ -81,7 +83,7 @@ public final class RustCacheLocks implements AutoCloseable {
         if (!acquired) {
             return null;
         }
-        CacheLock lock = new CacheLock(cache, lockKey, ownerToken, this::removeActiveLock);
+        CacheLock lock = new CacheLock(cache, lockKey, ownerToken, this);
         lock.snapshotFence(fence);
         activeLocks.add(lock);
         if (closed.get()) {
@@ -93,10 +95,7 @@ public final class RustCacheLocks implements AutoCloseable {
 
     public boolean runOnce(String name, long ttlMillis, ThrowingRunnable task) {
         Objects.requireNonNull(task, "task");
-        return runOnceChecked(name, ttlMillis, lock -> {
-            task.run();
-            lock.ensureValid();
-        });
+        return runOnceChecked(name, ttlMillis, new CheckedTaskAdapter(task));
     }
 
     public boolean runOnceChecked(String name, long ttlMillis, ThrowingLockRunnable task) {
@@ -149,42 +148,37 @@ public final class RustCacheLocks implements AutoCloseable {
         // a manager-wide millisecond wakeup after the short task has ended.
         synchronized (this) {
             ensureOpen();
-            renewalExecutor.allowCoreThreadTimeOut(false);
+            ScheduledThreadPoolExecutor exec = ensureRenewalExecutor();
+            exec.allowCoreThreadTimeOut(false);
             renewalSchedules.incrementAndGet();
-            return renewalExecutor.scheduleWithFixedDelay(() -> {
-                try {
-                    if (!lock.renew(ttlMillis)) {
-                        lock.markLost();
-                    }
-                } catch (RuntimeException e) {
-                    lock.markLost();
-                }
-            }, intervalMillis, intervalMillis, TimeUnit.MILLISECONDS);
+            return exec.scheduleWithFixedDelay(
+                    new SingleLockRenewTask(lock, ttlMillis),
+                    intervalMillis,
+                    intervalMillis,
+                    TimeUnit.MILLISECONDS);
         }
     }
 
     private synchronized void startSharedRenewer(long intervalMillis) {
         ensureOpen();
-        renewalExecutor.allowCoreThreadTimeOut(false);
+        ScheduledThreadPoolExecutor exec = ensureRenewalExecutor();
+        exec.allowCoreThreadTimeOut(false);
         if (intervalMillis >= sharedIntervalMillis) return;
         if (sharedRenewal != null) sharedRenewal.cancel(false);
         sharedIntervalMillis = intervalMillis;
         renewalSchedules.incrementAndGet();
-        sharedRenewal = renewalExecutor.scheduleWithFixedDelay(
-                this::renewActiveLocks, intervalMillis, intervalMillis, TimeUnit.MILLISECONDS);
+        sharedRenewal = exec.scheduleWithFixedDelay(
+                sharedRenewTask, intervalMillis, intervalMillis, TimeUnit.MILLISECONDS);
     }
 
     private void renewActiveLocks() {
         for (CacheLock lock : activeLocks) {
-            // A shared tick can fall just after acquisition. Never renew that
-            // fresh lease or block its commit on an unnecessary Redis command.
-            // Tick <= ttl/3 leaves at least ttl/3 before expiry for a due lease.
             lock.renewIfDue(System.nanoTime());
         }
         refreshSharedRenewer();
     }
 
-    private synchronized void removeActiveLock(CacheLock lock) {
+    synchronized void removeActiveLock(CacheLock lock) {
         activeLocks.remove(lock);
         refreshSharedRenewer();
     }
@@ -196,9 +190,10 @@ public final class RustCacheLocks implements AutoCloseable {
                 interval = Math.min(interval, lock.sharedRenewalIntervalMillis());
             }
         }
-        // Only shared renewals can wait beyond keep-alive; raw locks need no worker.
-        // Tiny renewals have <= 99 ms queue delays; a running task owns its worker.
-        renewalExecutor.allowCoreThreadTimeOut(interval == Long.MAX_VALUE);
+        ScheduledThreadPoolExecutor exec = renewalExecutor;
+        if (exec != null) {
+            exec.allowCoreThreadTimeOut(interval == Long.MAX_VALUE);
+        }
         if (interval == sharedIntervalMillis) return;
         if (sharedRenewal != null) sharedRenewal.cancel(false);
         sharedRenewal = null;
@@ -210,21 +205,34 @@ public final class RustCacheLocks implements AutoCloseable {
 
     synchronized long sharedIntervalMillisForTest() { return sharedIntervalMillis; }
 
-    int renewalPoolSizeForTest() { return renewalExecutor.getPoolSize(); }
+    int renewalPoolSizeForTest() {
+        ScheduledThreadPoolExecutor exec = renewalExecutor;
+        return exec == null ? 0 : exec.getPoolSize();
+    }
 
-    int renewalQueueSizeForTest() { return renewalExecutor.getQueue().size(); }
+    int renewalQueueSizeForTest() {
+        ScheduledThreadPoolExecutor exec = renewalExecutor;
+        return exec == null ? 0 : exec.getQueue().size();
+    }
 
-    boolean renewalAllowsCoreTimeoutForTest() { return renewalExecutor.allowsCoreThreadTimeOut(); }
+    boolean renewalAllowsCoreTimeoutForTest() {
+        ScheduledThreadPoolExecutor exec = renewalExecutor;
+        return exec == null || exec.allowsCoreThreadTimeOut();
+    }
 
     boolean awaitRenewalTerminationForTest(long timeout, TimeUnit unit) throws InterruptedException {
-        return renewalExecutor.awaitTermination(timeout, unit);
+        ScheduledThreadPoolExecutor exec = renewalExecutor;
+        return exec == null || exec.awaitTermination(timeout, unit);
     }
 
     @Override
     public void close() {
         if (!closed.get()) NativeRedisBridge.requireExternalLeaseControlThread();
         if (closed.compareAndSet(false, true)) {
-            renewalExecutor.shutdownNow();
+            ScheduledThreadPoolExecutor exec = renewalExecutor;
+            if (exec != null) {
+                exec.shutdownNow();
+            }
             for (CacheLock lock : activeLocks) {
                 try {
                     lock.close();
@@ -258,16 +266,107 @@ public final class RustCacheLocks implements AutoCloseable {
         return TokenRandomHolder.PREFIX + ':' + Long.toHexString(sequence);
     }
 
+    private static final class RenewalThreadFactory implements ThreadFactory {
+        @Override
+        public Thread newThread(Runnable task) {
+            Thread thread = new Thread(
+                    null,
+                    task,
+                    "java-rust-cache-lock-renewer-" + THREAD_SEQUENCE.incrementAndGet(),
+                    256L * 1024L);
+            thread.setDaemon(true);
+            return thread;
+        }
+    }
+
+    private static final class CheckedTaskAdapter implements ThrowingLockRunnable {
+        private final ThrowingRunnable task;
+
+        private CheckedTaskAdapter(ThrowingRunnable task) {
+            this.task = task;
+        }
+
+        @Override
+        public void run(CacheLock lock) throws Exception {
+            task.run();
+            lock.ensureValid();
+        }
+    }
+
+    private static final class SingleLockRenewTask implements Runnable {
+        private final CacheLock lock;
+        private final long ttlMillis;
+
+        private SingleLockRenewTask(CacheLock lock, long ttlMillis) {
+            this.lock = lock;
+            this.ttlMillis = ttlMillis;
+        }
+
+        @Override
+        public void run() {
+            try {
+                if (!lock.renew(ttlMillis)) {
+                    lock.markLost();
+                }
+            } catch (RuntimeException e) {
+                lock.markLost();
+            }
+        }
+    }
+
+    private static final class SharedRenewTask implements Runnable {
+        private final RustCacheLocks owner;
+
+        private SharedRenewTask(RustCacheLocks owner) {
+            this.owner = owner;
+        }
+
+        @Override
+        public void run() {
+            owner.renewActiveLocks();
+        }
+    }
+
     private static final class TokenRandomHolder {
-        // Independent JVMs get 128 random bits; the counter prevents reuse within
-        // this JVM without a shared PRNG lock or an entropy read on every refresh.
+        private static final char[] HEX = "0123456789abcdef".toCharArray();
         private static final String PREFIX = prefix();
         private static final AtomicLong SEQUENCE = new AtomicLong();
 
         private static String prefix() {
             byte[] bytes = new byte[16];
-            new SecureRandom().nextBytes(bytes);
-            return HexFormat.of().formatHex(bytes);
+            if (!readUrandom(bytes)) {
+                SecureRandomFallback.fill(bytes);
+            }
+            char[] hex = new char[32];
+            for (int i = 0; i < 16; i++) {
+                int v = bytes[i] & 0xFF;
+                hex[i << 1] = HEX[v >>> 4];
+                hex[(i << 1) + 1] = HEX[v & 0xF];
+            }
+            return new String(hex);
+        }
+
+        private static boolean readUrandom(byte[] target) {
+            File devUrandom = new File("/dev/urandom");
+            if (!devUrandom.exists()) return false;
+            try (FileInputStream in = new FileInputStream(devUrandom)) {
+                int off = 0;
+                while (off < target.length) {
+                    int n = in.read(target, off, target.length - off);
+                    if (n <= 0) return false;
+                    off += n;
+                }
+                return true;
+            } catch (IOException ignored) {
+                return false;
+            }
+        }
+    }
+
+    /** Isolated JCA SecureRandom fallback used only on platforms without /dev/urandom (e.g. Windows). */
+    private static final class SecureRandomFallback {
+        private static void fill(byte[] bytes) {
+            new java.security.SecureRandom().nextBytes(bytes);
         }
     }
 

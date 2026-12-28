@@ -69,6 +69,11 @@ public final class VersionedJsonProjectionReaders {
      * every cache request. A missing optional projection returns
      * {@code cacheNotReady} instead of failing application startup.</p>
      */
+    public BoundProjection bind(String projection) {
+        String projectionName = requireText(projection, "projection");
+        return new BoundProjection(projectionName, readers.get(projectionName));
+    }
+
     public BoundProjection bind(ProjectionId projection) {
         String projectionName = requireValue(projection, "projection");
         return new BoundProjection(projectionName, readers.get(projectionName));
@@ -139,6 +144,10 @@ public final class VersionedJsonProjectionReaders {
 
         public CompletableFuture<CacheReadResult> getMetaAsync() {
             return reader == null ? CompletableFuture.completedFuture(CacheReadResult.cacheNotReady()) : reader.getMetaAsync();
+        }
+
+        public BoundIndex bind(String index) {
+            return new BoundIndex(reader, requireText(index, "index"));
         }
 
         public BoundIndex bind(ProjectionIndex index) {

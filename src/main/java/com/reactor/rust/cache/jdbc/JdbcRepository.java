@@ -343,13 +343,41 @@ public abstract class JdbcRepository implements AutoCloseable {
         public static GroupQuery bounded(String sql, int probeRows, String orderBy) {
             String original = normalize(sql);
             if (probeRows < 1 || probeRows > 256) throw new IllegalArgumentException("Probe rows must be 1..256");
-            if (orderBy == null || !orderBy.matches("[A-Za-z_][A-Za-z0-9_]*(\\s*,\\s*[A-Za-z_][A-Za-z0-9_]*)*"))
+            if (!isValidOrderByList(orderBy))
                 throw new IllegalArgumentException("Group order must be a literal list of column names");
             String probe = "with reactor_group_probe as (select * from (" + original
                     + ") reactor_group_source limit " + (probeRows + 1) + ") "
                     + "select reactor_group_probe.*, (select count(*) > " + probeRows
                     + " from reactor_group_probe) as reactor_group_overflow from reactor_group_probe order by " + orderBy;
             return new GroupQuery(original, probe);
+        }
+
+        private static boolean isValidOrderByList(String orderBy) {
+            if (orderBy == null || orderBy.isEmpty()) return false;
+            int len = orderBy.length();
+            int i = 0;
+            while (true) {
+                if (i >= len || !isIdentStart(orderBy.charAt(i))) return false;
+                i++;
+                while (i < len && isIdentPart(orderBy.charAt(i))) i++;
+                while (i < len && isAsciiWhitespace(orderBy.charAt(i))) i++;
+                if (i == len) return true;
+                if (orderBy.charAt(i) != ',') return false;
+                i++;
+                while (i < len && isAsciiWhitespace(orderBy.charAt(i))) i++;
+            }
+        }
+
+        private static boolean isIdentStart(char c) {
+            return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_';
+        }
+
+        private static boolean isIdentPart(char c) {
+            return isIdentStart(c) || (c >= '0' && c <= '9');
+        }
+
+        private static boolean isAsciiWhitespace(char c) {
+            return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == 0x0B;
         }
 
         private static String normalize(String sql) {
@@ -371,10 +399,32 @@ public abstract class JdbcRepository implements AutoCloseable {
     }
 
     protected final List<String> queryStrings(String operation, String sql, String columnName) {
-        List<String> values = query(operation, sql, SqlBinder.none(), row -> row.getString(columnName));
-        values.removeIf(value -> value == null || value.isBlank());
+        List<String> raw = query(operation, sql, SqlBinder.none(), new StringColumnMapper(columnName));
+        List<String> values = new ArrayList<>(raw.size());
+        for (int i = 0; i < raw.size(); i++) {
+            String v = raw.get(i);
+            if (v != null && !v.isBlank()) values.add(v);
+        }
         return values;
     }
+
+    private static final class StringColumnMapper implements RowMapper<String> {
+        private final String columnName;
+
+        private StringColumnMapper(String columnName) {
+            this.columnName = columnName;
+        }
+
+        @Override
+        public String map(ResultSet row) throws Exception {
+            return row.getString(columnName);
+        }
+    }
+
+    private static final SqlBinder NOOP_BINDER = new SqlBinder() {
+        @Override
+        public void bind(PreparedStatement statement) {}
+    };
 
     protected final <T> void forEachIdPage(
             int pageSize,
@@ -413,7 +463,7 @@ public abstract class JdbcRepository implements AutoCloseable {
         void bind(PreparedStatement statement) throws Exception;
 
         static SqlBinder none() {
-            return statement -> {};
+            return NOOP_BINDER;
         }
     }
 
